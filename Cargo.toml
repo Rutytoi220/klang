@@ -1,0 +1,32 @@
+[package]
+name = "shaztui"
+version = "0.1.0"
+edition = "2021"
+description = "Keyboard-first terminal audio recognition & music intelligence TUI"
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
+clap = { version = "4", features = ["derive"] }
+cpal = "0.15"
+rustfft = "6"
+symphonia = { version = "0.5", features = ["all"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+walkdir = "2"
+dirs = "5"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+futures = "0.3"
+toml = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
