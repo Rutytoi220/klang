@@ -1,6 +1,6 @@
 //! Application state, background identification, and key handling.
 
-use crate::audio::{self, AudioEngine, InputMode, Lane};
+use crate::audio::{self, AudioBus, AudioService, InputMode, Lane, METER_BANDS};
 use crate::cloud::{self, CloudMatch, LyricsDoc, ShazamError, SongMeta};
 use crate::config::{self, Config};
 use crate::db::{self, Database, HistoryEntry, MatchResult};
@@ -164,7 +164,7 @@ pub struct PromptState {
 pub struct App {
     pub config: Config,
     pub db: Arc<Mutex<Database>>,
-    pub audio: AudioEngine,
+    pub audio: AudioService,
     pub input_mode: InputMode,
     pub warp: WarpMode,
     pub listening: bool,
@@ -176,9 +176,10 @@ pub struct App {
     pub history_scroll: usize,
     pub lyrics_scroll: usize,
     pub track_count: usize,
-    pub spectrum: Vec<f32>,
+    pub spectrum: [f32; METER_BANDS],
     pub desktop_level: f32,
     pub mic_level: f32,
+    pub spinner: u8,
     pub toast: Option<(String, Instant)>,
     pub prompt: Option<PromptState>,
     pub indexing: Option<IndexState>,
@@ -199,7 +200,7 @@ impl App {
         let mut app = Self {
             config,
             db,
-            audio: AudioEngine::new(),
+            audio: AudioService::spawn(),
             input_mode: InputMode::Both,
             warp: WarpMode::Normal,
             listening: false,
@@ -211,9 +212,10 @@ impl App {
             history_scroll: 0,
             lyrics_scroll: 0,
             track_count,
-            spectrum: vec![0.0; 32],
+            spectrum: [0.0; METER_BANDS],
             desktop_level: 0.0,
             mic_level: 0.0,
+            spinner: 0,
             toast: None,
             prompt: None,
             indexing: None,
@@ -224,15 +226,9 @@ impl App {
         };
 
         if app.config.auto_listen {
-            match app.audio.start(app.input_mode) {
-                Ok(()) => {
-                    app.listening = true;
-                    app.last_auto = Instant::now();
-                }
-                Err(err) => {
-                    app.set_toast(format!("Could not start audio: {err}"));
-                }
-            }
+            app.listening = true;
+            app.last_auto = Instant::now();
+            app.audio.start(app.input_mode);
         }
         Ok(app)
     }
@@ -320,36 +316,24 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
-        let desktop = self.audio.snapshot_samples(Lane::Desktop, 2048);
-        let mic = self.audio.snapshot_samples(Lane::Mic, 2048);
-        let desktop_rms = dsp::rms(&desktop);
-        let mic_rms = dsp::rms(&mic);
-        self.desktop_level = dsp::level_from_rms(&desktop);
-        self.mic_level = dsp::level_from_rms(&mic);
-
-        let visual = match (self.input_mode.desktop_enabled(), self.input_mode.mic_enabled()) {
-            (true, true) => {
-                if desktop_rms >= mic_rms {
-                    &desktop
-                } else {
-                    &mic
-                }
-            }
-            (true, false) => &desktop,
-            (false, true) => &mic,
-            (false, false) => &desktop,
-        };
-        self.spectrum = dsp::spectrum_bars(visual, 32);
+        let meter = self.audio.meter();
+        self.desktop_level = meter.desktop_level;
+        self.mic_level = meter.mic_level;
+        self.spectrum = meter.spectrum;
+        if self.matching {
+            self.spinner = self.spinner.wrapping_add(1);
+        }
 
         if let Some(error) = self.audio.take_error() {
             self.set_toast(error);
         }
 
         if self.listening && !self.matching && self.last_auto.elapsed() >= AUTO_SCAN_INTERVAL {
-            let audible = self.input_mode.lanes().into_iter().any(|lane| {
-                let recent = self.audio.snapshot(lane, 1.0);
-                !recent.is_empty() && dsp::rms(&recent) > audio::SILENCE_RMS
-            });
+            let audible = self
+                .input_mode
+                .lanes()
+                .into_iter()
+                .any(|lane| lane_level(&meter, lane) > 0.02);
             if audible {
                 self.trigger_identification(self.window_secs());
             }
@@ -365,37 +349,30 @@ impl App {
 
     pub fn toggle_listening(&mut self) {
         if self.listening {
-            self.audio.stop_all();
+            self.audio.stop();
             self.listening = false;
-            self.spectrum.iter_mut().for_each(|v| *v = 0.0);
+            self.spectrum = [0.0; METER_BANDS];
             self.desktop_level = 0.0;
             self.mic_level = 0.0;
             return;
         }
-        match self.audio.start(self.input_mode) {
-            Ok(()) => {
-                self.listening = true;
-                self.last_auto = Instant::now();
-            }
-            Err(err) => self.set_toast(format!("Could not start audio: {err}")),
-        }
+        self.audio.start(self.input_mode);
+        self.listening = true;
+        self.last_auto = Instant::now();
     }
 
     pub fn cycle_input_mode(&mut self) {
         let next = self.input_mode.next();
+        self.input_mode = next;
         if self.listening {
-            match self.audio.set_mode(next) {
-                Ok(()) => {
-                    self.input_mode = next;
-                    self.last_auto = Instant::now();
-                    self.set_toast(format!("Input: {}", next.label()));
-                }
-                Err(err) => self.set_toast(format!("Could not switch input: {err}")),
-            }
-        } else {
-            self.input_mode = next;
-            self.set_toast(format!("Input: {} (paused)", next.label()));
+            self.audio.set_mode(next);
+            self.last_auto = Instant::now();
         }
+        self.set_toast(format!(
+            "Input: {}{}",
+            next.label(),
+            if self.listening { "" } else { " (paused)" }
+        ));
     }
 
     pub fn cycle_warp(&mut self) {
@@ -403,36 +380,30 @@ impl App {
         self.set_toast(format!("Warp probe: {}", self.warp.label()));
     }
 
-    fn gather_candidates(&self, secs: f64) -> Vec<(Lane, Vec<f32>)> {
-        let mut candidates = Vec::new();
-        for lane in self.input_mode.lanes() {
-            let samples = self.audio.snapshot(lane, secs);
-            if samples.len() < dsp::SAMPLE_RATE as usize {
-                continue;
-            }
-            if dsp::rms(&samples) > audio::SILENCE_RMS {
-                candidates.push((lane, samples));
-            }
-        }
-        candidates
-    }
-
     pub fn trigger_identification(&mut self, secs: f64) {
         if self.matching {
             return;
         }
         self.last_auto = Instant::now();
-        let candidates = self.gather_candidates(secs);
-        if candidates.is_empty() {
+        let meter = self.audio.meter();
+        let audible = self
+            .input_mode
+            .lanes()
+            .into_iter()
+            .any(|lane| lane_level(&meter, lane) > 0.02);
+        if !audible {
             self.set_toast("No audible signal (RMS below threshold)");
             return;
         }
         self.matching = true;
+        self.spinner = 0;
         let tx = self.tx.clone();
         let db = Arc::clone(&self.db);
         let warp = self.warp;
+        let bus = self.audio.bus();
+        let lanes = self.input_mode.lanes();
         tokio::spawn(async move {
-            identify_worker(candidates, warp, db, tx).await;
+            identify_worker(bus, lanes, secs, warp, db, tx).await;
         });
     }
 
@@ -631,6 +602,27 @@ impl App {
     }
 }
 
+fn lane_level(meter: &audio::MeterLevels, lane: Lane) -> f32 {
+    match lane {
+        Lane::Desktop => meter.desktop_level,
+        Lane::Mic => meter.mic_level,
+    }
+}
+
+fn gather_candidates(bus: &AudioBus, lanes: &[Lane], secs: f64) -> Vec<(Lane, Vec<f32>)> {
+    let mut candidates = Vec::new();
+    for &lane in lanes {
+        let samples = bus.snapshot(lane, secs);
+        if samples.len() < dsp::SAMPLE_RATE as usize {
+            continue;
+        }
+        if dsp::rms(&samples) > audio::SILENCE_RMS {
+            candidates.push((lane, samples));
+        }
+    }
+    candidates
+}
+
 struct LaneScan {
     lane: Lane,
     local: Option<(MatchResult, f64)>,
@@ -650,30 +642,54 @@ fn checked_label(lanes: &[Lane]) -> String {
 }
 
 async fn identify_worker(
-    candidates: Vec<(Lane, Vec<f32>)>,
+    bus: AudioBus,
+    lanes: Vec<Lane>,
+    secs: f64,
     warp: WarpMode,
     db: Arc<Mutex<Database>>,
     tx: UnboundedSender<BgEvent>,
 ) {
+    // Copying the rolling windows and running dB checks happens off the UI and
+    // async runtime threads.
+    let candidates = tokio::task::spawn_blocking(move || gather_candidates(&bus, &lanes, secs))
+        .await
+        .unwrap_or_default();
+    if candidates.is_empty() {
+        let _ = tx.send(BgEvent::NoMatch(
+            "No audible signal (RMS below threshold)".to_string(),
+        ));
+        return;
+    }
+
     let mut tasks = Vec::with_capacity(candidates.len());
     for (lane, samples) in candidates {
-        let samples = Arc::new(samples);
         let db = Arc::clone(&db);
-        let local_samples = Arc::clone(&samples);
-        let local = tokio::task::spawn_blocking(move || -> Option<(MatchResult, f64)> {
-            let guard = db.lock().ok()?;
-            db::identify_local(&guard, &local_samples, warp)
+        // Local DB lookup AND Shazam constellation generation are CPU-heavy.
+        let blocking = tokio::task::spawn_blocking(move || {
+            let local = db
+                .lock()
+                .ok()
+                .and_then(|guard| db::identify_local(&guard, &samples, warp));
+            let prepared = cloud::prepare_shazam_request(&samples).ok();
+            (local, prepared)
         });
-        let cloud = async move { cloud::identify_shazam(&samples).await };
         tasks.push(async move {
-            let (local, cloud_result) = tokio::join!(local, cloud);
-            let (cloud, error) = match cloud_result {
-                Ok(found) => (Some(found), None),
-                Err(err) => (None, Some(err)),
+            let (local, prepared) = blocking.await.unwrap_or((None, None));
+            let (cloud, error) = match prepared {
+                Some(request) => match cloud::send_shazam_prepared(&request).await {
+                    Ok(found) => (Some(found), None),
+                    Err(err) => (None, Some(err)),
+                },
+                None => (
+                    None,
+                    Some(ShazamError::Api(
+                        "could not build Shazam signature".to_string(),
+                    )),
+                ),
             };
             LaneScan {
                 lane,
-                local: local.ok().flatten(),
+                local,
                 cloud,
                 error,
             }

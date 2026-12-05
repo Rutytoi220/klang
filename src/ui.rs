@@ -16,6 +16,11 @@ const MUTED: Color = Color::DarkGray;
 const ACCENT: Color = Color::Cyan;
 
 const SPECTRUM_GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn spinner(app: &App) -> &'static str {
+    SPINNER[app.spinner as usize % SPINNER.len()]
+}
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -52,7 +57,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
 fn status_text(app: &App) -> (String, Color) {
     if app.matching {
         (
-            format!("◌ Scanning [{}]", app.input_mode.label()),
+            format!(
+                "{} Scanning [{}]",
+                spinner(app),
+                app.input_mode.label()
+            ),
             ACCENT,
         )
     } else if app.listening {
@@ -174,7 +183,11 @@ fn hero_lines(app: &App) -> Vec<Line<'static>> {
 
     if app.matching {
         lines.push(Line::from(Span::styled(
-            format!("Scanning {} audio…", app.input_mode.label()),
+            format!(
+                "{} Scanning {} audio…",
+                spinner(app),
+                app.input_mode.label()
+            ),
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(

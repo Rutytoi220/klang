@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -98,6 +98,73 @@ impl Lane {
         }
     }
 
+}
+
+pub const METER_BANDS: usize = 32;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MeterLevels {
+    pub desktop_level: f32,
+    pub mic_level: f32,
+    pub spectrum: [f32; METER_BANDS],
+}
+
+struct MeterSnapshot {
+    desktop: AtomicU32,
+    mic: AtomicU32,
+    bars: [AtomicU32; METER_BANDS],
+}
+
+impl MeterSnapshot {
+    fn new() -> Self {
+        Self {
+            desktop: AtomicU32::new(0),
+            mic: AtomicU32::new(0),
+            bars: std::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
+
+    fn store(&self, desktop: f32, mic: f32, bars: &[f32; METER_BANDS]) {
+        self.desktop.store(desktop.to_bits(), Ordering::Relaxed);
+        self.mic.store(mic.to_bits(), Ordering::Relaxed);
+        for (slot, value) in self.bars.iter().zip(bars) {
+            slot.store(value.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn read(&self) -> MeterLevels {
+        let mut spectrum = [0.0f32; METER_BANDS];
+        for (dst, src) in spectrum.iter_mut().zip(&self.bars) {
+            *dst = f32::from_bits(src.load(Ordering::Relaxed));
+        }
+        MeterLevels {
+            desktop_level: f32::from_bits(self.desktop.load(Ordering::Relaxed)),
+            mic_level: f32::from_bits(self.mic.load(Ordering::Relaxed)),
+            spectrum,
+        }
+    }
+}
+
+/// Lock-free UI view of the audio rings + a 30 Hz meter snapshot.
+#[derive(Clone)]
+pub struct AudioBus {
+    desktop_ring: AudioRing,
+    mic_ring: AudioRing,
+    meter: Arc<MeterSnapshot>,
+}
+
+impl AudioBus {
+    pub fn meter(&self) -> MeterLevels {
+        self.meter.read()
+    }
+
+    pub fn snapshot(&self, lane: Lane, secs: f64) -> Vec<f32> {
+        let n = (secs.max(0.0) * dsp::SAMPLE_RATE as f64) as usize;
+        match lane {
+            Lane::Desktop => self.desktop_ring.snapshot(n),
+            Lane::Mic => self.mic_ring.snapshot(n),
+        }
+    }
 }
 
 /// Thread-safe rolling buffer of 16 kHz mono samples.
@@ -294,8 +361,13 @@ impl AudioEngine {
         self.ring(lane).snapshot(n)
     }
 
-    pub fn snapshot_samples(&self, lane: Lane, samples: usize) -> Vec<f32> {
-        self.ring(lane).snapshot(samples)
+    /// Shared, lock-free handles for the UI and background analyzers.
+    pub fn bus(&self) -> AudioBus {
+        AudioBus {
+            desktop_ring: self.desktop_ring.clone(),
+            mic_ring: self.mic_ring.clone(),
+            meter: Arc::new(MeterSnapshot::new()),
+        }
     }
 
     pub fn take_error(&self) -> Option<String> {
@@ -509,6 +581,125 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.stop_all();
     }
+}
+
+enum AudioCommand {
+    Start(InputMode),
+    SetMode(InputMode),
+    Stop,
+    Shutdown,
+}
+
+/// Background audio controller. Start/stop/device resolution never runs on the
+/// UI thread, and meters are produced by a dedicated 30 Hz analyzer thread.
+pub struct AudioService {
+    tx: std::sync::mpsc::Sender<AudioCommand>,
+    bus: AudioBus,
+    error: Arc<Mutex<Option<String>>>,
+    control: Option<JoinHandle<()>>,
+    meter_stop: Arc<AtomicBool>,
+    meter_thread: Option<JoinHandle<()>>,
+}
+
+impl AudioService {
+    pub fn spawn() -> Self {
+        let engine = AudioEngine::new();
+        let bus = engine.bus();
+        let error = engine.error.clone();
+        let meter_stop = Arc::new(AtomicBool::new(false));
+        let meter_thread = spawn_meter_thread(bus.clone(), meter_stop.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let control = thread::spawn(move || {
+            let mut engine = engine;
+            while let Ok(command) = rx.recv() {
+                match command {
+                    AudioCommand::Start(mode) => {
+                        let _ = engine.start(mode);
+                    }
+                    AudioCommand::SetMode(mode) => {
+                        let _ = engine.set_mode(mode);
+                    }
+                    AudioCommand::Stop => engine.stop_all(),
+                    AudioCommand::Shutdown => {
+                        engine.stop_all();
+                        break;
+                    }
+                }
+            }
+        });
+
+        Self {
+            tx,
+            bus,
+            error,
+            control: Some(control),
+            meter_stop,
+            meter_thread: Some(meter_thread),
+        }
+    }
+
+    pub fn bus(&self) -> AudioBus {
+        self.bus.clone()
+    }
+
+    pub fn meter(&self) -> MeterLevels {
+        self.bus.meter()
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut e| e.take())
+    }
+
+    pub fn start(&self, mode: InputMode) {
+        let _ = self.tx.send(AudioCommand::Start(mode));
+    }
+
+    pub fn set_mode(&self, mode: InputMode) {
+        let _ = self.tx.send(AudioCommand::SetMode(mode));
+    }
+
+    pub fn stop(&self) {
+        let _ = self.tx.send(AudioCommand::Stop);
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.tx.send(AudioCommand::Shutdown);
+        if let Some(handle) = self.control.take() {
+            let _ = handle.join();
+        }
+        self.meter_stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.meter_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AudioService {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn spawn_meter_thread(bus: AudioBus, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let desktop = bus.desktop_ring.snapshot(1024);
+            let mic = bus.mic_ring.snapshot(1024);
+            let desktop_level = dsp::level_from_rms(&desktop);
+            let mic_level = dsp::level_from_rms(&mic);
+            let visual = if desktop_level >= mic_level {
+                &desktop
+            } else {
+                &mic
+            };
+            let bars_vec = dsp::spectrum_bars(visual, METER_BANDS);
+            let mut bars = [0.0f32; METER_BANDS];
+            bars.copy_from_slice(&bars_vec);
+            bus.meter.store(desktop_level, mic_level, &bars);
+            thread::sleep(Duration::from_millis(33));
+        }
+    })
 }
 
 fn set_error(slot: &Arc<Mutex<Option<String>>>, message: String) {

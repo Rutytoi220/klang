@@ -30,7 +30,10 @@ const SHAZAM_UNKNOWN: u32 = 0x9411_9C00;
 const SHAZAM_TAIL: u32 = 0x007C_0000;
 const PEAK_RADIUS: isize = 3;
 const PEAK_THRESHOLD_RATIO: f64 = 1.5;
-const MIN_PEAK_ENERGY: f32 = 1.0;
+const MIN_PEAK_ENERGY: f32 = 1.0 / 64.0;
+/// One peak every 5 frames at 125 fps ≈ 25 peaks/sec ceiling; the SNR gate
+/// keeps typical music around 15–20 peaks/sec.
+const PEAK_BUCKET_FRAMES: usize = 5;
 const MAX_SIGNATURE_SECONDS: usize = 10;
 
 const SHAZAM_BANDS: [(u32, f32, f32); 4] = [
@@ -124,10 +127,10 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 struct SignaturePeak {
     band: usize,
     frame: u32,
-    /// Shazam units of 0.5 Hz (1000 Hz -> 2000).
+    /// SongRec's corrected frequency bin (FFT bin * 64 + interpolation).
     freq_bin: u16,
-    /// Linear FFT magnitude (`sqrt(re^2 + im^2)`).
-    magnitude: f32,
+    /// SongRec's log magnitude, encoded as a 16-bit value.
+    magnitude: u16,
 }
 
 /// Build the `data:audio/vnd.shazam.sig;base64,...` URI for a 16 kHz mono
@@ -156,10 +159,12 @@ fn build_signature_bytes(samples: &[f32]) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&3u32.to_le_bytes()); // 3 == 16000 Hz
+    // RawSignatureHeader.shifted_sample_rate_id: 3 (16 kHz) << 27.
+    out.extend_from_slice(&(3u32 << 27).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&((slice.len() as u32).saturating_add(16_000)).to_le_bytes());
+    // number_samples + sample_rate * 0.24
+    out.extend_from_slice(&((slice.len() as u32).saturating_add(3_840)).to_le_bytes());
     out.extend_from_slice(&SHAZAM_TAIL.to_le_bytes());
     debug_assert_eq!(out.len(), 48);
     out.extend_from_slice(&body);
@@ -171,11 +176,7 @@ fn build_signature_bytes(samples: &[f32]) -> Vec<u8> {
 
 fn build_signature_body(samples: &[f32]) -> Vec<u8> {
     let peaks = extract_signature_peaks(samples);
-    let mut body = Vec::new();
-    body.extend_from_slice(&0x4000_0000u32.to_le_bytes());
-    body.extend_from_slice(&8u32.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
+    let mut contents = Vec::new();
 
     for (band, &(tag, _, _)) in SHAZAM_BANDS.iter().enumerate() {
         let mut entries = Vec::new();
@@ -188,22 +189,26 @@ fn build_signature_body(samples: &[f32]) -> Vec<u8> {
             } else {
                 entries.push(delta as u8);
             }
-            let amplitude = ((peak.magnitude.ln() * 1477.3 + 6144.0) / 256.0)
-                .clamp(0.0, 255.0) as u8;
-            entries.push(amplitude);
+            entries.extend_from_slice(&peak.magnitude.to_le_bytes());
             entries.extend_from_slice(&peak.freq_bin.to_le_bytes());
             last_frame = peak.frame;
         }
         if entries.is_empty() {
             continue;
         }
+        let unpadded = entries.len();
         while entries.len() % 4 != 0 {
             entries.push(0);
         }
-        body.extend_from_slice(&tag.to_le_bytes());
-        body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        body.extend_from_slice(&entries);
+        contents.extend_from_slice(&tag.to_le_bytes());
+        contents.extend_from_slice(&(unpadded as u32).to_le_bytes());
+        contents.extend_from_slice(&entries);
     }
+
+    let mut body = Vec::with_capacity(contents.len() + 8);
+    body.extend_from_slice(&0x4000_0000u32.to_le_bytes());
+    body.extend_from_slice(&((contents.len() as u32) + 8).to_le_bytes());
+    body.extend_from_slice(&contents);
     body
 }
 
@@ -214,9 +219,10 @@ fn extract_signature_peaks(samples: &[f32]) -> Vec<SignaturePeak> {
     let frames = (samples.len() - SHAZAM_FFT) / SHAZAM_HOP + 1;
     let bins = SHAZAM_FFT / 2 + 1;
     let bin_hz = dsp::SAMPLE_RATE as f32 / SHAZAM_FFT as f32;
+    // SongRec's hanning(2050)[1:-1], i.e. no zero samples at the edges.
     let window: Vec<f32> = (0..SHAZAM_FFT)
         .map(|i| {
-            let x = std::f32::consts::PI * 2.0 * i as f32 / (SHAZAM_FFT as f32 - 1.0);
+            let x = std::f32::consts::PI * 2.0 * (i + 1) as f32 / (SHAZAM_FFT as f32 + 1.0);
             0.5 - 0.5 * x.cos()
         })
         .collect();
@@ -236,13 +242,16 @@ fn extract_signature_peaks(samples: &[f32]) -> Vec<SignaturePeak> {
     for frame in 0..frames {
         let start = frame * SHAZAM_HOP;
         for i in 0..SHAZAM_FFT {
-            buffer[i] = Complex::new(samples[start + i] * window[i], 0.0);
+            // SongRec's v1 protocol scales normalized f32 PCM back to s16.
+            buffer[i] = Complex::new(samples[start + i] * 32768.0 * window[i], 0.0);
         }
         fft.process(&mut buffer);
         let base = frame * bins;
         for bin in 0..bins {
             let value = buffer[bin];
-            spectrum[base + bin] = value.re * value.re + value.im * value.im;
+            // SongRec divides the s16 FFT power by 2^17 and clamps the floor.
+            let power = (value.re * value.re + value.im * value.im) / (1u32 << 17) as f32;
+            spectrum[base + bin] = power.max(1e-10);
         }
     }
 
@@ -262,7 +271,8 @@ fn extract_signature_peaks(samples: &[f32]) -> Vec<SignaturePeak> {
             + prefix[f0 * stride + b0]
     };
 
-    let mut peaks: Vec<SignaturePeak> = Vec::new();
+    let mut buckets: Vec<Option<SignaturePeak>> =
+        vec![None; (frames + PEAK_BUCKET_FRAMES - 1) / PEAK_BUCKET_FRAMES];
     for (band, &(lo, hi)) in band_ranges.iter().enumerate() {
         for frame in 0..frames {
             for bin in lo..hi {
@@ -309,20 +319,45 @@ fn extract_signature_peaks(samples: &[f32]) -> Vec<SignaturePeak> {
                     continue;
                 }
 
-                let freq_hz = bin as f32 * bin_hz;
+                let magnitude = (energy.max(1.0 / 64.0).ln() * 1477.3 + 6144.0) as u16;
+                let before = (spectrum[frame * bins + bin - 1].max(1.0 / 64.0).ln()
+                    * 1477.3
+                    + 6144.0) as f32;
+                let after = (spectrum[frame * bins + bin + 1].max(1.0 / 64.0).ln()
+                    * 1477.3
+                    + 6144.0) as f32;
+                let centre = magnitude as f32;
+                let variation_1 = centre * 2.0 - before - after;
+                if variation_1 <= 0.0 {
+                    continue;
+                }
+                let variation_2 = (after - before) * 32.0 / variation_1;
+                let corrected = bin as f32 * 64.0 + variation_2;
+                if corrected < 0.0 || corrected > u16::MAX as f32 {
+                    continue;
+                }
+                let freq_hz = corrected * (16_000.0 / 2.0 / 1024.0 / 64.0);
                 if !(250.0..=5500.0).contains(&freq_hz) {
                     continue;
                 }
-                peaks.push(SignaturePeak {
+                let candidate = SignaturePeak {
                     band,
                     frame: frame as u32,
-                    freq_bin: (freq_hz * 2.0).round() as u16,
-                    magnitude: energy.sqrt(),
-                });
+                    freq_bin: corrected as u16,
+                    magnitude,
+                };
+                let bucket = frame / PEAK_BUCKET_FRAMES;
+                let replace = buckets[bucket]
+                    .map(|current| candidate.magnitude > current.magnitude)
+                    .unwrap_or(true);
+                if replace {
+                    buckets[bucket] = Some(candidate);
+                }
             }
         }
     }
 
+    let mut peaks: Vec<SignaturePeak> = buckets.into_iter().flatten().collect();
     peaks.sort_by_key(|peak| (peak.frame, peak.band));
     peaks
 }
@@ -336,8 +371,16 @@ pub fn debug_peak_counts(samples: &[f32]) -> [usize; 4] {
     counts
 }
 
-/// POST a signature and return the raw HTTP status plus response body.
-async fn send_shazam_request(samples: &[f32]) -> Result<(u16, String), ShazamError> {
+/// CPU-side Shazam work (resampling window + constellation + signature).
+#[derive(Debug, Clone)]
+pub struct ShazamRequest {
+    pub signature: String,
+    pub sample_ms: u64,
+    pub timestamp: i64,
+}
+
+/// Build the expensive signature payload. Call this from `spawn_blocking`.
+pub fn prepare_shazam_request(samples: &[f32]) -> Result<ShazamRequest, ShazamError> {
     if samples.len() < dsp::SAMPLE_RATE as usize {
         return Err(ShazamError::Api(
             "need at least one second of audio for Shazam".to_string(),
@@ -349,9 +392,17 @@ async fn send_shazam_request(samples: &[f32]) -> Result<(u16, String), ShazamErr
     } else {
         samples
     };
-    let signature = build_shazam_signature(slice);
-    let sample_ms = slice.len() as u64 * 1000 / dsp::SAMPLE_RATE as u64;
-    let now = Utc::now().timestamp_millis();
+    Ok(ShazamRequest {
+        signature: build_shazam_signature(slice),
+        sample_ms: slice.len() as u64 * 1000 / dsp::SAMPLE_RATE as u64,
+        timestamp: Utc::now().timestamp_millis(),
+    })
+}
+
+/// POST a prepared signature and return the raw HTTP status plus body.
+async fn post_shazam_prepared(
+    request: &ShazamRequest,
+) -> Result<(u16, String), ShazamError> {
     let uuid = Uuid::new_v4();
     let url = format!(
         "https://amp.shazam.com/discovery/v5/en/US/android/-/tag/{uuid}/{uuid}?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true&hidelb=true&video=v3"
@@ -359,11 +410,11 @@ async fn send_shazam_request(samples: &[f32]) -> Result<(u16, String), ShazamErr
     let body = json!({
         "geolocation": { "altitude": 0, "latitude": 0, "longitude": 0 },
         "signature": {
-            "samplems": sample_ms,
-            "timestamp": now,
-            "uri": signature
+            "samplems": request.sample_ms,
+            "timestamp": request.timestamp,
+            "uri": request.signature
         },
-        "timestamp": now,
+        "timestamp": request.timestamp,
         "timezone": "Europe/Paris"
     });
 
@@ -386,9 +437,11 @@ async fn send_shazam_request(samples: &[f32]) -> Result<(u16, String), ShazamErr
     Ok((status, body))
 }
 
-/// Query Shazam's discovery endpoint. Requires network access.
-pub async fn identify_shazam(samples: &[f32]) -> Result<CloudMatch, ShazamError> {
-    let (status, body) = send_shazam_request(samples).await?;
+/// Send a signature prepared on the blocking pool.
+pub async fn send_shazam_prepared(
+    request: &ShazamRequest,
+) -> Result<CloudMatch, ShazamError> {
+    let (status, body) = post_shazam_prepared(request).await?;
     if !(200..300).contains(&status) {
         return Err(ShazamError::Http(status));
     }
@@ -397,9 +450,23 @@ pub async fn identify_shazam(samples: &[f32]) -> Result<CloudMatch, ShazamError>
     parse_shazam_response(&value)
 }
 
+/// Query Shazam's discovery endpoint. Signature generation runs on the
+/// blocking pool so the caller's async runtime is never occupied by FFTs.
+pub async fn identify_shazam(samples: &[f32]) -> Result<CloudMatch, ShazamError> {
+    let owned = samples.to_vec();
+    let request = tokio::task::spawn_blocking(move || prepare_shazam_request(&owned))
+        .await
+        .map_err(|err| ShazamError::Api(format!("signature worker failed: {err}")))??;
+    send_shazam_prepared(&request).await
+}
+
 /// Raw Shazam probe for `klang debug-audio` (status + response body).
 pub async fn debug_shazam_request(samples: &[f32]) -> Result<(u16, String), ShazamError> {
-    send_shazam_request(samples).await
+    let owned = samples.to_vec();
+    let request = tokio::task::spawn_blocking(move || prepare_shazam_request(&owned))
+        .await
+        .map_err(|err| ShazamError::Api(format!("signature worker failed: {err}")))??;
+    post_shazam_prepared(&request).await
 }
 
 fn parse_shazam_response(value: &Value) -> Result<CloudMatch, ShazamError> {
@@ -408,9 +475,12 @@ fn parse_shazam_response(value: &Value) -> Result<CloudMatch, ShazamError> {
         .and_then(|m| m.as_array())
         .ok_or(ShazamError::NoMatch)?;
     let first = matches.first().ok_or(ShazamError::NoMatch)?;
-    let track = first
+    // Current discovery responses put the matched track at the top level;
+    // older responses nested it inside matches[0]. Support both.
+    let track = value
         .get("track")
-        .ok_or_else(|| ShazamError::Api("Shazam match had no track".to_string()))?;
+        .or_else(|| first.get("track"))
+        .ok_or(ShazamError::NoMatch)?;
 
     let title = track
         .get("title")
@@ -764,10 +834,21 @@ mod tests {
         assert_eq!(payload, bytes.len() - 48);
         let crc = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
         assert_eq!(crc, crc32_ieee(&bytes[8..]));
-        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 3);
+        assert_eq!(
+            u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            3 << 27
+        );
         assert_eq!(
             u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
-            samples.len() as u32 + 16_000
+            samples.len() as u32 + 3_840
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[48..52].try_into().unwrap()),
+            0x4000_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[52..56].try_into().unwrap()) as usize,
+            bytes.len() - 48
         );
     }
 
@@ -777,8 +858,8 @@ mod tests {
         let peaks = extract_signature_peaks(&samples);
         assert!(!peaks.is_empty(), "no constellation peaks");
         for peak in &peaks {
-            // Shazam's internal frequency unit is 0.5 Hz.
-            assert!((500..=11_000).contains(&peak.freq_bin));
+            // Corrected SongRec bins: 250 Hz -> ~2048, 5500 Hz -> ~45056.
+            assert!((2_000..=45_100).contains(&peak.freq_bin));
             assert!(peak.frame as f32 <= 6.0 * 125.0);
         }
         let counts = debug_peak_counts(&samples);

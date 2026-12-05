@@ -87,7 +87,7 @@ async fn run_tui() -> Result<()> {
 
     let mut terminal = ratatui::init();
     let result = tui_loop(&mut terminal, &mut app).await;
-    app.audio.stop_all();
+    app.audio.shutdown();
     ratatui::restore();
     result
 }
