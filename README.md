@@ -39,7 +39,8 @@ simultaneously by default.
 
 ```sh
 klang                              # launch the TUI
-klang index ~/Music                # fingerprint a local library
+klang index ~/Music                # parallel, resumable, first 120s per track
+klang index ~/Music --full         # fingerprint complete tracks
 klang identify track.flac          # one-shot identification
 klang identify track.flac --warp all-warps
 klang debug-audio                  # 3s Desktop+Mic capture/Shazam diagnostics

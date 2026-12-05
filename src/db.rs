@@ -4,10 +4,18 @@ use crate::audio;
 use crate::dsp::{self, WarpMode, HOP_SIZE};
 use anyhow::{Context, Result};
 use chrono::Utc;
+use rayon::prelude::*;
 use rusqlite::{params, Connection};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use walkdir::WalkDir;
+
+/// Stop fingerprinting after this many seconds unless `--full` is requested.
+pub const DEFAULT_INDEX_SECONDS: u64 = 120;
+const WRITE_BATCH_TRACKS: usize = 250;
 
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "mp4", "mka", "wv", "aiff", "aif",
@@ -58,6 +66,14 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_inner(path, true)
+    }
+
+    fn open_for_index(path: &Path) -> Result<Self> {
+        Self::open_inner(path, false)
+    }
+
+    fn open_inner(path: &Path, create_fp_index: bool) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
@@ -65,7 +81,7 @@ impl Database {
         let conn = Connection::open(path)
             .with_context(|| format!("opening database {}", path.display()))?;
         let db = Self { conn };
-        db.migrate()?;
+        db.migrate(create_fp_index)?;
         Ok(db)
     }
 
@@ -74,14 +90,15 @@ impl Database {
         let db = Self {
             conn: Connection::open_in_memory()?,
         };
-        db.migrate()?;
+        db.migrate(true)?;
         Ok(db)
     }
 
-    fn migrate(&self) -> Result<()> {
+    fn migrate(&self, create_fp_index: bool) -> Result<()> {
         self.conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size=-64000;
              CREATE TABLE IF NOT EXISTS tracks (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  title TEXT NOT NULL,
@@ -95,7 +112,6 @@ impl Database {
                  track_id INTEGER NOT NULL,
                  anchor_time INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_fp_hash ON fingerprints(hash);
              CREATE UNIQUE INDEX IF NOT EXISTS idx_track_path ON tracks(path);
              CREATE TABLE IF NOT EXISTS history (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,6 +124,11 @@ impl Database {
                  lyrics TEXT
              );",
         )?;
+        if create_fp_index {
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_fp_hash ON fingerprints(hash);",
+            )?;
+        }
         Ok(())
     }
 
@@ -125,15 +146,17 @@ impl Database {
         Ok(count as usize)
     }
 
-    pub fn track_exists_path(&self, path: &str) -> Result<bool> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM tracks WHERE path = ?1",
-            params![path],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
+    fn all_track_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM tracks")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut paths = Vec::new();
+        for row in rows {
+            paths.push(row?);
+        }
+        Ok(paths)
     }
 
+    #[cfg(test)]
     pub fn insert_track(
         &self,
         title: &str,
@@ -150,6 +173,7 @@ impl Database {
         Ok(self.conn.last_insert_rowid())
     }
 
+    #[cfg(test)]
     pub fn insert_fingerprints(&self, track_id: i64, hashes: &[(u32, u32)]) -> Result<()> {
         if hashes.is_empty() {
             return Ok(());
@@ -380,11 +404,195 @@ pub fn is_audio_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Index a directory recursively. `progress(done, total, path)` is called for
-/// every discovered file.
-pub fn index_directory<F>(dir: &Path, db_path: &Path, mut progress: F) -> Result<IndexSummary>
+#[derive(Debug, Clone, Default)]
+pub struct IndexProgress {
+    pub done: usize,
+    pub total: usize,
+    pub skipped: usize,
+    pub current: String,
+}
+
+struct ProgressCounters {
+    done: AtomicUsize,
+    indexed: AtomicUsize,
+    skipped: AtomicUsize,
+    failed: AtomicUsize,
+    current: Mutex<String>,
+}
+
+impl ProgressCounters {
+    fn new() -> Self {
+        Self {
+            done: AtomicUsize::new(0),
+            indexed: AtomicUsize::new(0),
+            skipped: AtomicUsize::new(0),
+            failed: AtomicUsize::new(0),
+            current: Mutex::new(String::new()),
+        }
+    }
+
+    fn snapshot(&self, total: usize) -> IndexProgress {
+        IndexProgress {
+            done: self.done.load(Ordering::Relaxed),
+            total,
+            skipped: self.skipped.load(Ordering::Relaxed),
+            current: self.current.lock().map(|c| c.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+struct TrackBatch {
+    title: String,
+    artist: String,
+    album: String,
+    path: String,
+    duration_secs: f64,
+    hashes: Vec<(u32, u32)>,
+}
+
+enum FileOutcome {
+    Skipped,
+    Failed,
+    Indexed(TrackBatch),
+}
+
+fn canonical_string(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn process_file(
+    path: &Path,
+    existing: &HashSet<String>,
+    max_seconds: Option<u64>,
+) -> FileOutcome {
+    let raw = path.to_string_lossy().to_string();
+    let canonical = canonical_string(path);
+    if existing.contains(&raw) || existing.contains(&canonical) {
+        return FileOutcome::Skipped;
+    }
+
+    let decoded = match audio::decode_audio_file(path) {
+        Ok(decoded) if decoded.duration_secs >= 2.0 => decoded,
+        _ => return FileOutcome::Failed,
+    };
+    let mut samples = decoded.resampled_16k();
+    if let Some(seconds) = max_seconds {
+        let limit = (seconds as usize).saturating_mul(dsp::SAMPLE_RATE as usize);
+        if samples.len() > limit {
+            samples.truncate(limit);
+        }
+    }
+    let fp = dsp::fingerprint(&samples);
+    if fp.hashes.len() < 20 {
+        return FileOutcome::Failed;
+    }
+    let (title, artist, album) = derive_metadata(path);
+    FileOutcome::Indexed(TrackBatch {
+        title,
+        artist,
+        album,
+        path: canonical,
+        duration_secs: decoded.duration_secs,
+        hashes: fp.hashes,
+    })
+}
+
+fn write_track_chunk(conn: &mut Connection, tracks: &[TrackBatch]) -> Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut insert_track = tx.prepare(
+            "INSERT INTO tracks (title, artist, album, path, duration_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut insert_fp = tx.prepare(
+            "INSERT INTO fingerprints (hash, track_id, anchor_time) VALUES (?1, ?2, ?3)",
+        )?;
+        for track in tracks {
+            insert_track.execute(params![
+                track.title,
+                track.artist,
+                track.album,
+                track.path,
+                track.duration_secs
+            ])?;
+            let track_id = tx.last_insert_rowid();
+            for &(hash, anchor) in &track.hashes {
+                insert_fp.execute(params![hash as i64, track_id, anchor as i64])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn writer_thread(
+    db_path: &Path,
+    rx: mpsc::Receiver<TrackBatch>,
+    counters: Arc<ProgressCounters>,
+) -> Result<()> {
+    let mut conn = Connection::open(db_path)
+        .with_context(|| format!("opening database {}", db_path.display()))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA cache_size=-64000;
+         DROP INDEX IF EXISTS idx_fp_hash;",
+    )?;
+
+    let mut chunk: Vec<TrackBatch> = Vec::with_capacity(WRITE_BATCH_TRACKS);
+    for track in rx {
+        chunk.push(track);
+        if chunk.len() >= WRITE_BATCH_TRACKS {
+            write_track_chunk(&mut conn, &chunk)?;
+            counters
+                .indexed
+                .fetch_add(chunk.len(), Ordering::Relaxed);
+            chunk.clear();
+        }
+    }
+    if !chunk.is_empty() {
+        write_track_chunk(&mut conn, &chunk)?;
+        counters
+            .indexed
+            .fetch_add(chunk.len(), Ordering::Relaxed);
+    }
+
+    // Build the lookup index once after all bulk writes.
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_fp_hash ON fingerprints(hash);")?;
+    Ok(())
+}
+
+fn spawn_progress_thread<F>(
+    counters: Arc<ProgressCounters>,
+    total: usize,
+    stop: Arc<AtomicBool>,
+    mut progress: F,
+) -> thread::JoinHandle<()>
 where
-    F: FnMut(usize, usize, &Path),
+    F: FnMut(IndexProgress) + Send + 'static,
+{
+    thread::spawn(move || loop {
+        progress(counters.snapshot(total));
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(200));
+    })
+}
+
+/// Index a directory recursively with parallel decoding/fingerprinting and a
+/// single batched SQLite writer. `max_seconds` caps fingerprinting per track.
+pub fn index_directory<F>(
+    dir: &Path,
+    db_path: &Path,
+    max_seconds: Option<u64>,
+    progress: F,
+) -> Result<IndexSummary>
+where
+    F: FnMut(IndexProgress) + Send + 'static,
 {
     if !dir.is_dir() {
         anyhow::bail!("not a directory: {}", dir.display());
@@ -398,40 +606,73 @@ where
         .filter(|path| is_audio_path(path))
         .collect();
     let total = files.len();
-    let db = Database::open(db_path)?;
-    let mut summary = IndexSummary::default();
 
-    for (i, path) in files.iter().enumerate() {
-        progress(i, total, path);
-        let path_string = path.to_string_lossy().to_string();
-        if db.track_exists_path(&path_string)? {
-            summary.skipped += 1;
-            continue;
+    // Load existing canonical paths once; interrupted runs resume immediately.
+    let existing: Arc<HashSet<String>> = {
+        let db = Database::open_for_index(db_path)?;
+        let mut set = HashSet::new();
+        for raw in db.all_track_paths()? {
+            if let Ok(canonical) = std::fs::canonicalize(&raw) {
+                set.insert(canonical.to_string_lossy().to_string());
+            }
+            set.insert(raw);
         }
-        match audio::decode_audio_file(path) {
-            Ok(decoded) if decoded.duration_secs >= 2.0 => {
-                let samples = decoded.resampled_16k();
-                let fp = dsp::fingerprint(&samples);
-                if fp.hashes.len() < 20 {
-                    summary.failed += 1;
-                    continue;
+        Arc::new(set)
+    };
+
+    let counters = Arc::new(ProgressCounters::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let progress_thread = spawn_progress_thread(
+        Arc::clone(&counters),
+        total,
+        Arc::clone(&stop),
+        progress,
+    );
+
+    let (tx, rx) = mpsc::sync_channel::<TrackBatch>(64);
+    let db_path_owned = db_path.to_path_buf();
+    let writer_counters = Arc::clone(&counters);
+    let writer = thread::spawn(move || writer_thread(&db_path_owned, rx, writer_counters));
+
+    let abort = Arc::new(AtomicBool::new(false));
+    files.par_iter().for_each(|path| {
+        if abort.load(Ordering::Relaxed) {
+            return;
+        }
+        let outcome = process_file(path, &existing, max_seconds);
+        match outcome {
+            FileOutcome::Skipped => {
+                counters.skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            FileOutcome::Failed => {
+                counters.failed.fetch_add(1, Ordering::Relaxed);
+            }
+            FileOutcome::Indexed(track) => {
+                if tx.send(track).is_err() {
+                    abort.store(true, Ordering::Relaxed);
                 }
-                let (title, artist, album) = derive_metadata(path);
-                let track_id =
-                    db.insert_track(&title, &artist, &album, &path_string, decoded.duration_secs)?;
-                db.insert_fingerprints(track_id, &fp.hashes)?;
-                summary.indexed += 1;
-            }
-            Ok(_) => {
-                summary.failed += 1;
-            }
-            Err(_) => {
-                summary.failed += 1;
             }
         }
-    }
-    progress(total, total, dir);
-    Ok(summary)
+        if let Ok(mut current) = counters.current.lock() {
+            *current = path.to_string_lossy().to_string();
+        }
+        counters.done.fetch_add(1, Ordering::Relaxed);
+    });
+    drop(tx);
+
+    let writer_result = match writer.join() {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("SQLite writer thread panicked")),
+    };
+    stop.store(true, Ordering::SeqCst);
+    let _ = progress_thread.join();
+    writer_result?;
+
+    Ok(IndexSummary {
+        indexed: counters.indexed.load(Ordering::Relaxed),
+        skipped: counters.skipped.load(Ordering::Relaxed),
+        failed: counters.failed.load(Ordering::Relaxed),
+    })
 }
 
 #[cfg(test)]

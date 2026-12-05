@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -32,6 +32,9 @@ enum Commands {
     Index {
         /// Directory containing audio files.
         dir: PathBuf,
+        /// Fingerprint entire tracks instead of the first 120 seconds.
+        #[arg(long)]
+        full: bool,
     },
     /// Identify a single audio file from the command line.
     Identify {
@@ -69,7 +72,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         None => run_tui().await,
-        Some(Commands::Index { dir }) => run_index(dir),
+        Some(Commands::Index { dir, full }) => run_index(dir, full),
         Some(Commands::Identify { file, warp }) => run_identify(file, warp.into()).await,
         Some(Commands::DebugAudio) => run_debug_audio().await,
     }
@@ -124,21 +127,45 @@ async fn tui_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -
     Ok(())
 }
 
-fn run_index(dir: PathBuf) -> Result<()> {
+fn run_index(dir: PathBuf, full: bool) -> Result<()> {
     let db_path = config::db_path();
+    let max_seconds = if full {
+        None
+    } else {
+        Some(db::DEFAULT_INDEX_SECONDS)
+    };
     println!(
-        "Indexing {} into {}",
+        "Indexing {} into {} ({})",
         dir.display(),
-        db_path.display()
-    );
-    let summary = db::index_directory(&dir, &db_path, |done, total, path| {
-        if total > 0 {
-            eprint!("\r[{done}/{total}] {}", path.display());
-            if done + 1 >= total {
-                eprintln!();
-            }
+        db_path.display(),
+        if full {
+            "full tracks".to_string()
+        } else {
+            format!("first {}s per track", db::DEFAULT_INDEX_SECONDS)
         }
+    );
+
+    let started = Instant::now();
+    let summary = db::index_directory(&dir, &db_path, max_seconds, move |p| {
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let rate = p.done as f64 / elapsed;
+        let remaining = p.total.saturating_sub(p.done);
+        let eta = if rate > 0.0 {
+            (remaining as f64 / rate) as u64
+        } else {
+            0
+        };
+        eprint!(
+            "\r[{}/{}] {:.1} tracks/sec · ETA {:02}:{:02} · skipped {}",
+            p.done,
+            p.total,
+            rate,
+            eta / 60,
+            eta % 60,
+            p.skipped
+        );
     })?;
+    eprintln!();
     println!(
         "Done: {} indexed, {} skipped, {} failed",
         summary.indexed, summary.skipped, summary.failed

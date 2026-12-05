@@ -528,17 +528,18 @@ impl App {
         let db_path = config::db_path();
         tokio::task::spawn_blocking(move || {
             let progress_tx = tx_progress;
-            let result = db::index_directory(&path, &db_path, |done, total, file| {
-                let _ = progress_tx.send(BgEvent::IndexProgress {
-                    done,
-                    total,
-                    current: file
-                        .file_name()
-                        .and_then(|f| f.to_str())
-                        .unwrap_or("")
-                        .to_string(),
-                });
-            });
+            let result = db::index_directory(
+                &path,
+                &db_path,
+                Some(db::DEFAULT_INDEX_SECONDS),
+                move |progress| {
+                    let _ = progress_tx.send(BgEvent::IndexProgress {
+                        done: progress.done,
+                        total: progress.total,
+                        current: progress.current,
+                    });
+                },
+            );
             match result {
                 Ok(summary) => {
                     let _ = tx.send(BgEvent::IndexDone {
