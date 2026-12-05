@@ -1,47 +1,51 @@
 //! Application state, background identification, and key handling.
 
-use crate::audio::{self, AudioEngine, Source};
-use crate::cloud::{self, LyricsDoc, SongMeta};
+use crate::audio::{self, AudioEngine, InputMode, Lane};
+use crate::cloud::{self, CloudMatch, LyricsDoc, ShazamError, SongMeta};
 use crate::config::{self, Config};
 use crate::db::{self, Database, HistoryEntry, MatchResult};
 use crate::dsp::{self, WarpMode};
 use anyhow::Result;
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyModifiers};
+use futures::future::join_all;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+const AUTO_SCAN_INTERVAL: Duration = Duration::from_secs(6);
+const CLOUD_CONFIDENCE: f32 = 0.90;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
     Details,
-    History,
     Lyrics,
+    History,
 }
 
 impl FocusPane {
     pub fn next(self) -> Self {
         match self {
-            Self::Details => Self::History,
-            Self::History => Self::Lyrics,
-            Self::Lyrics => Self::Details,
+            Self::Details => Self::Lyrics,
+            Self::Lyrics => Self::History,
+            Self::History => Self::Details,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Details => Self::Lyrics,
-            Self::History => Self::Details,
-            Self::Lyrics => Self::History,
+            Self::Details => Self::History,
+            Self::Lyrics => Self::Details,
+            Self::History => Self::Lyrics,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Details => "Details",
-            Self::History => "History",
             Self::Lyrics => "Lyrics",
+            Self::History => "History",
         }
     }
 }
@@ -64,10 +68,11 @@ pub struct MatchDetails {
     pub duration_secs: f64,
     pub cover_url: Option<String>,
     pub matched_at: String,
+    pub heard_on: Option<Lane>,
 }
 
 impl MatchDetails {
-    fn from_local(found: MatchResult, ratio: f64) -> Self {
+    fn from_local(found: MatchResult, ratio: f64, lane: Lane) -> Self {
         let offset_secs = found.offset_secs();
         let album = if found.album.is_empty() {
             None
@@ -91,14 +96,15 @@ impl MatchDetails {
             duration_secs: found.duration_secs,
             cover_url: None,
             matched_at: Utc::now().to_rfc3339(),
+            heard_on: Some(lane),
         }
     }
 
     fn from_cloud(
         meta: SongMeta,
         confidence: f32,
-        duration_secs: f64,
         offset_secs: Option<f64>,
+        lane: Lane,
     ) -> Self {
         let offset_secs = offset_secs.unwrap_or(0.0);
         Self {
@@ -119,9 +125,10 @@ impl MatchDetails {
             warp_label: "Normal".to_string(),
             matched_hashes: 0,
             query_hashes: 0,
-            duration_secs,
+            duration_secs: 0.0,
             cover_url: meta.cover_url,
             matched_at: Utc::now().to_rfc3339(),
+            heard_on: Some(lane),
         }
     }
 }
@@ -158,7 +165,7 @@ pub struct App {
     pub config: Config,
     pub db: Arc<Mutex<Database>>,
     pub audio: AudioEngine,
-    pub source: Source,
+    pub input_mode: InputMode,
     pub warp: WarpMode,
     pub listening: bool,
     pub matching: bool,
@@ -170,16 +177,14 @@ pub struct App {
     pub lyrics_scroll: usize,
     pub track_count: usize,
     pub spectrum: Vec<f32>,
-    pub peaks: Vec<dsp::Peak>,
-    pub vu: f32,
-    pub status: String,
+    pub desktop_level: f32,
+    pub mic_level: f32,
     pub toast: Option<(String, Instant)>,
     pub prompt: Option<PromptState>,
     pub indexing: Option<IndexState>,
     pub quit: bool,
     tx: UnboundedSender<BgEvent>,
     rx: UnboundedReceiver<BgEvent>,
-    last_peaks: Instant,
     last_auto: Instant,
 }
 
@@ -195,7 +200,7 @@ impl App {
             config,
             db,
             audio: AudioEngine::new(),
-            source: Source::DesktopMonitor,
+            input_mode: InputMode::Both,
             warp: WarpMode::Normal,
             listening: false,
             matching: false,
@@ -206,29 +211,25 @@ impl App {
             history_scroll: 0,
             lyrics_scroll: 0,
             track_count,
-            spectrum: vec![0.0; 64],
-            peaks: Vec::new(),
-            vu: 0.0,
-            status: "Ready".to_string(),
+            spectrum: vec![0.0; 32],
+            desktop_level: 0.0,
+            mic_level: 0.0,
             toast: None,
             prompt: None,
             indexing: None,
             quit: false,
             tx,
             rx,
-            last_peaks: Instant::now(),
             last_auto: Instant::now(),
         };
 
         if app.config.auto_listen {
-            match app.audio.start(app.source) {
+            match app.audio.start(app.input_mode) {
                 Ok(()) => {
                     app.listening = true;
                     app.last_auto = Instant::now();
-                    app.status = format!("Listening on {}", app.source.label());
                 }
                 Err(err) => {
-                    app.status = format!("Audio unavailable: {err}");
                     app.set_toast(format!("Could not start audio: {err}"));
                 }
             }
@@ -237,9 +238,7 @@ impl App {
     }
 
     pub fn set_toast(&mut self, message: impl Into<String>) {
-        let message = message.into();
-        self.status = message.clone();
-        self.toast = Some((message, Instant::now()));
+        self.toast = Some((message.into(), Instant::now()));
     }
 
     pub fn reload_history(&mut self) {
@@ -265,10 +264,6 @@ impl App {
                 self.matching = false;
                 self.lyrics = None;
                 self.lyrics_scroll = 0;
-                self.status = format!(
-                    "Matched {} — {} ({})",
-                    details.title, details.artist, details.source
-                );
                 if let Ok(db) = self.db.lock() {
                     let _ = db.record_history(
                         &details.source,
@@ -285,9 +280,6 @@ impl App {
             BgEvent::Lyrics(lyrics) => {
                 if let Some(doc) = lyrics {
                     self.lyrics = Some(doc);
-                    if self.status.starts_with("Matched") {
-                        self.status = format!("{}  ·  lyrics loaded", self.status);
-                    }
                 }
             }
             BgEvent::NoMatch(message) => {
@@ -323,32 +315,44 @@ impl App {
         }
     }
 
+    fn window_secs(&self) -> f64 {
+        (self.config.sample_window_secs as f64).clamp(5.0, 10.0)
+    }
+
     pub fn on_tick(&mut self) {
-        let recent = self.audio.ring().snapshot(2048);
-        self.spectrum = dsp::spectrum_bars(&recent, 64);
-        self.vu = (dsp::rms(&recent) * 7.0).clamp(0.0, 1.0);
+        let desktop = self.audio.snapshot_samples(Lane::Desktop, 2048);
+        let mic = self.audio.snapshot_samples(Lane::Mic, 2048);
+        let desktop_rms = dsp::rms(&desktop);
+        let mic_rms = dsp::rms(&mic);
+        self.desktop_level = dsp::level_from_rms(&desktop);
+        self.mic_level = dsp::level_from_rms(&mic);
+
+        let visual = match (self.input_mode.desktop_enabled(), self.input_mode.mic_enabled()) {
+            (true, true) => {
+                if desktop_rms >= mic_rms {
+                    &desktop
+                } else {
+                    &mic
+                }
+            }
+            (true, false) => &desktop,
+            (false, true) => &mic,
+            (false, false) => &desktop,
+        };
+        self.spectrum = dsp::spectrum_bars(visual, 32);
 
         if let Some(error) = self.audio.take_error() {
             self.set_toast(error);
         }
 
-        if self.listening && self.last_peaks.elapsed() >= Duration::from_millis(320) {
-            self.last_peaks = Instant::now();
-            let window = self.audio.snapshot_secs(4.0);
-            let fp = dsp::fingerprint(&window);
-            if fp.peaks.len() > 700 {
-                let skip = fp.peaks.len() - 700;
-                self.peaks = fp.peaks.into_iter().skip(skip).collect();
-            } else {
-                self.peaks = fp.peaks;
+        if self.listening && !self.matching && self.last_auto.elapsed() >= AUTO_SCAN_INTERVAL {
+            let audible = self.input_mode.lanes().into_iter().any(|lane| {
+                let recent = self.audio.snapshot(lane, 1.0);
+                !recent.is_empty() && dsp::rms(&recent) > audio::SILENCE_RMS
+            });
+            if audible {
+                self.trigger_identification(self.window_secs());
             }
-        }
-
-        if self.listening
-            && !self.matching
-            && self.last_auto.elapsed() >= Duration::from_secs(self.config.sample_window_secs.max(3))
-        {
-            self.trigger_identification(self.config.sample_window_secs.max(3) as f64);
             self.last_auto = Instant::now();
         }
 
@@ -361,38 +365,35 @@ impl App {
 
     pub fn toggle_listening(&mut self) {
         if self.listening {
-            self.audio.stop();
+            self.audio.stop_all();
             self.listening = false;
-            self.peaks.clear();
-            self.status = "Paused".to_string();
+            self.spectrum.iter_mut().for_each(|v| *v = 0.0);
+            self.desktop_level = 0.0;
+            self.mic_level = 0.0;
             return;
         }
-        if self.source == Source::FileInput {
-            self.source = Source::DesktopMonitor;
-        }
-        match self.audio.start(self.source) {
+        match self.audio.start(self.input_mode) {
             Ok(()) => {
                 self.listening = true;
                 self.last_auto = Instant::now();
-                self.status = format!("Listening on {}", self.source.label());
             }
             Err(err) => self.set_toast(format!("Could not start audio: {err}")),
         }
     }
 
-    pub fn toggle_source(&mut self) {
-        let next = self.source.toggled_input();
+    pub fn cycle_input_mode(&mut self) {
+        let next = self.input_mode.next();
         if self.listening {
-            match self.audio.start(next) {
+            match self.audio.set_mode(next) {
                 Ok(()) => {
-                    self.source = next;
+                    self.input_mode = next;
                     self.last_auto = Instant::now();
                     self.set_toast(format!("Input: {}", next.label()));
                 }
                 Err(err) => self.set_toast(format!("Could not switch input: {err}")),
             }
         } else {
-            self.source = next;
+            self.input_mode = next;
             self.set_toast(format!("Input: {} (paused)", next.label()));
         }
     }
@@ -402,27 +403,36 @@ impl App {
         self.set_toast(format!("Warp probe: {}", self.warp.label()));
     }
 
+    fn gather_candidates(&self, secs: f64) -> Vec<(Lane, Vec<f32>)> {
+        let mut candidates = Vec::new();
+        for lane in self.input_mode.lanes() {
+            let samples = self.audio.snapshot(lane, secs);
+            if samples.len() < dsp::SAMPLE_RATE as usize {
+                continue;
+            }
+            if dsp::rms(&samples) > audio::SILENCE_RMS {
+                candidates.push((lane, samples));
+            }
+        }
+        candidates
+    }
+
     pub fn trigger_identification(&mut self, secs: f64) {
         if self.matching {
             return;
         }
-        let samples = self.audio.snapshot_secs(secs);
-        let min_len = dsp::SAMPLE_RATE as usize;
-        if samples.len() < min_len {
-            self.set_toast(format!(
-                "Need at least 1 second of audio (have {:.1}s)",
-                samples.len() as f32 / dsp::SAMPLE_RATE as f32
-            ));
+        self.last_auto = Instant::now();
+        let candidates = self.gather_candidates(secs);
+        if candidates.is_empty() {
+            self.set_toast("No audible signal (RMS below threshold)");
             return;
         }
         self.matching = true;
-        self.status = "MATCHING…".to_string();
         let tx = self.tx.clone();
         let db = Arc::clone(&self.db);
         let warp = self.warp;
-        let config = self.config.clone();
         tokio::spawn(async move {
-            identify_worker(samples, warp, db, config, tx).await;
+            identify_worker(candidates, warp, db, tx).await;
         });
     }
 
@@ -485,12 +495,19 @@ impl App {
         let result = std::process::Command::new("sh")
             .arg("-c")
             .arg(&command)
-            .env("SHAZTUI_TITLE", &details.title)
-            .env("SHAZTUI_ARTIST", &details.artist)
-            .env("SHAZTUI_ALBUM", details.album.as_deref().unwrap_or(""))
-            .env("SHAZTUI_SOURCE", &details.source)
+            .env("KLANG_TITLE", &details.title)
+            .env("KLANG_ARTIST", &details.artist)
+            .env("KLANG_ALBUM", details.album.as_deref().unwrap_or(""))
+            .env("KLANG_SOURCE", &details.source)
             .env(
-                "SHAZTUI_CONFIDENCE",
+                "KLANG_INPUT",
+                details
+                    .heard_on
+                    .map(|lane| lane.label())
+                    .unwrap_or("unknown"),
+            )
+            .env(
+                "KLANG_CONFIDENCE",
                 format!("{:.3}", details.confidence),
             )
             .spawn();
@@ -535,7 +552,6 @@ impl App {
             total: 0,
             current: "Scanning…".to_string(),
         });
-        self.status = format!("Indexing {}…", path.display());
         let tx = self.tx.clone();
         let tx_progress = tx.clone();
         let db_path = config::db_path();
@@ -599,11 +615,8 @@ impl App {
         match code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char(' ') => self.toggle_listening(),
-            KeyCode::Enter => {
-                self.last_auto = Instant::now();
-                self.trigger_identification(5.0);
-            }
-            KeyCode::Char('s') => self.toggle_source(),
+            KeyCode::Enter => self.trigger_identification(self.window_secs()),
+            KeyCode::Char('s') => self.cycle_input_mode(),
             KeyCode::Char('w') => self.cycle_warp(),
             KeyCode::Char('y') => self.yank_match(),
             KeyCode::Char('x') => self.run_hook(),
@@ -618,85 +631,140 @@ impl App {
     }
 }
 
+struct LaneScan {
+    lane: Lane,
+    local: Option<(MatchResult, f64)>,
+    cloud: Option<CloudMatch>,
+    error: Option<ShazamError>,
+}
+
+fn checked_label(lanes: &[Lane]) -> String {
+    let desktop = lanes.contains(&Lane::Desktop);
+    let mic = lanes.contains(&Lane::Mic);
+    match (desktop, mic) {
+        (true, true) => "Desktop + Mic".to_string(),
+        (true, false) => "Desktop".to_string(),
+        (false, true) => "Mic".to_string(),
+        (false, false) => "no inputs".to_string(),
+    }
+}
+
 async fn identify_worker(
-    samples: Vec<f32>,
+    candidates: Vec<(Lane, Vec<f32>)>,
     warp: WarpMode,
     db: Arc<Mutex<Database>>,
-    _config: Config,
     tx: UnboundedSender<BgEvent>,
 ) {
-    let samples = Arc::new(samples);
-    let samples_for_local = Arc::clone(&samples);
-    let db_for_local = Arc::clone(&db);
-    let local = tokio::task::spawn_blocking(move || -> Option<(MatchResult, f64)> {
-        let guard = db_for_local.lock().ok()?;
-        db::identify_local(&guard, &samples_for_local, warp)
-    })
-    .await
-    .ok()
-    .flatten();
-
-    if let Some((found, ratio)) = local {
-        let details = MatchDetails::from_local(found, ratio);
-        let _ = tx.send(BgEvent::Match(Box::new(details.clone())));
-        match cloud::fetch_lyrics(
-            &details.artist,
-            &details.title,
-            details.album.as_deref(),
-            Some(details.duration_secs),
-        )
-        .await
-        {
-            Ok(lyrics) => {
-                let _ = tx.send(BgEvent::Lyrics(lyrics));
+    let mut tasks = Vec::with_capacity(candidates.len());
+    for (lane, samples) in candidates {
+        let samples = Arc::new(samples);
+        let db = Arc::clone(&db);
+        let local_samples = Arc::clone(&samples);
+        let local = tokio::task::spawn_blocking(move || -> Option<(MatchResult, f64)> {
+            let guard = db.lock().ok()?;
+            db::identify_local(&guard, &local_samples, warp)
+        });
+        let cloud = async move { cloud::identify_shazam(&samples).await };
+        tasks.push(async move {
+            let (local, cloud_result) = tokio::join!(local, cloud);
+            let (cloud, error) = match cloud_result {
+                Ok(found) => (Some(found), None),
+                Err(err) => (None, Some(err)),
+            };
+            LaneScan {
+                lane,
+                local: local.ok().flatten(),
+                cloud,
+                error,
             }
-            Err(_) => {
-                let _ = tx.send(BgEvent::Lyrics(None));
+        });
+    }
+
+    let scans = join_all(tasks).await;
+    let mut local_best: Option<(MatchResult, f64, Lane)> = None;
+    let mut cloud_best: Option<(CloudMatch, Lane)> = None;
+    let mut errors: Vec<ShazamError> = Vec::new();
+    let mut lanes_checked: Vec<Lane> = Vec::new();
+
+    for scan in scans {
+        lanes_checked.push(scan.lane);
+        if let Some((found, ratio)) = scan.local {
+            let better = local_best
+                .as_ref()
+                .map_or(true, |(current, _, _)| found.confidence > current.confidence);
+            if better {
+                local_best = Some((found, ratio, scan.lane));
             }
         }
+        if let Some(found) = scan.cloud {
+            if cloud_best.is_none() {
+                cloud_best = Some((found, scan.lane));
+            }
+        }
+        if let Some(error) = scan.error {
+            if !matches!(error, ShazamError::NoMatch) {
+                errors.push(error);
+            }
+        }
+    }
+
+    let prefer_local = match (&local_best, &cloud_best) {
+        (Some((found, _, _)), Some(_)) => found.confidence >= CLOUD_CONFIDENCE,
+        (Some(_), None) => true,
+        _ => false,
+    };
+
+    if prefer_local {
+        let (found, ratio, lane) = local_best.expect("local best checked");
+        let details = MatchDetails::from_local(found, ratio, lane);
+        let _ = tx.send(BgEvent::Match(Box::new(details.clone())));
+        fetch_and_send_lyrics(&tx, &details).await;
         return;
     }
 
-    // Local miss: fall through to the online waterfall.
-    let cloud_result = cloud::identify_shazam(&samples).await;
-    let cloud_match = match cloud_result {
-        Ok(found) => found,
-        Err(err) => {
-            let _ = tx.send(BgEvent::NoMatch(format!(
-                "No local match · Shazam unavailable: {err}"
-            )));
-            return;
+    if let Some((cloud_match, lane)) = cloud_best {
+        let CloudMatch { meta, offset_secs } = cloud_match;
+        let mut meta = meta;
+        let mut source = "Shazam".to_string();
+        if let Ok(enrichment) = cloud::enrich_musicbrainz(&meta.artist, &meta.title).await {
+            if meta.album.is_none() {
+                meta.album = enrichment.album;
+            }
+            if meta.year.is_none() {
+                meta.year = enrichment.year;
+            }
+            if meta.genre.is_none() {
+                meta.genre = enrichment.genre;
+            }
+            if meta.isrc.is_none() {
+                meta.isrc = enrichment.isrc;
+            }
+            source = "Shazam + MusicBrainz".to_string();
         }
-    };
-
-    let cloud::CloudMatch { meta, offset_secs } = cloud_match;
-    let mut meta = meta;
-    let mut source = "Shazam".to_string();
-    if let Ok(enrichment) = cloud::enrich_musicbrainz(&meta.artist, &meta.title).await {
-        if meta.album.is_none() {
-            meta.album = enrichment.album;
-        }
-        if meta.year.is_none() {
-            meta.year = enrichment.year;
-        }
-        if meta.genre.is_none() {
-            meta.genre = enrichment.genre;
-        }
-        if meta.isrc.is_none() {
-            meta.isrc = enrichment.isrc;
-        }
-        source = "Shazam + MusicBrainz".to_string();
+        meta.source = source;
+        let details =
+            MatchDetails::from_cloud(meta, CLOUD_CONFIDENCE, offset_secs, lane);
+        let _ = tx.send(BgEvent::Match(Box::new(details.clone())));
+        fetch_and_send_lyrics(&tx, &details).await;
+        return;
     }
-    meta.source = source;
 
-    let duration = samples.len() as f64 / dsp::SAMPLE_RATE as f64;
-    let details = MatchDetails::from_cloud(meta, 0.95, duration, offset_secs);
-    let _ = tx.send(BgEvent::Match(Box::new(details.clone())));
+    let checked = checked_label(&lanes_checked);
+    let message = if let Some(error) = errors.first() {
+        format!("Network/API error: {error}")
+    } else {
+        format!("No match found (checked {checked})")
+    };
+    let _ = tx.send(BgEvent::NoMatch(message));
+}
+
+async fn fetch_and_send_lyrics(tx: &UnboundedSender<BgEvent>, details: &MatchDetails) {
+    let duration = (details.duration_secs > 0.0).then_some(details.duration_secs);
     match cloud::fetch_lyrics(
         &details.artist,
         &details.title,
         details.album.as_deref(),
-        Some(details.duration_secs),
+        duration,
     )
     .await
     {

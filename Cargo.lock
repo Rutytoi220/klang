@@ -1342,6 +1342,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "klang"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "cpal",
+ "crossterm",
+ "dirs",
+ "futures",
+ "ratatui",
+ "reqwest",
+ "rusqlite",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "tokio",
+ "toml",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
 name = "lab"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2468,31 +2493,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest",
-]
-
-[[package]]
-name = "shaztui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "chrono",
- "clap",
- "cpal",
- "crossterm",
- "dirs",
- "futures",
- "ratatui",
- "reqwest",
- "rusqlite",
- "rustfft",
- "serde",
- "serde_json",
- "symphonia",
- "tokio",
- "toml",
- "uuid",
- "walkdir",
 ]
 
 [[package]]

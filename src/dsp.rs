@@ -98,7 +98,10 @@ pub fn warp_label(ratio: f64) -> String {
 pub struct Peak {
     pub frame: u32,
     pub bin: u16,
+    /// Populated for diagnostics and tests; the live UI uses the 64-band view.
+    #[allow(dead_code)]
     pub freq_hz: f32,
+    #[allow(dead_code)]
     pub magnitude: f32,
 }
 
@@ -106,6 +109,8 @@ pub struct Peak {
 pub struct Fingerprint {
     /// `(hash, anchor_time_in_frames)` pairs.
     pub hashes: Vec<(u32, u32)>,
+    /// Kept for diagnostics/tests; matching only needs `hashes`.
+    #[allow(dead_code)]
     pub peaks: Vec<Peak>,
     /// Number of analysis frames (kept for diagnostics/tests).
     #[allow(dead_code)]
@@ -166,6 +171,21 @@ pub fn rms(samples: &[f32]) -> f32 {
     }
     let sum: f32 = samples.iter().map(|s| s * s).sum();
     (sum / samples.len() as f32).sqrt()
+}
+
+/// True RMS level in dBFS. Digital silence clamps to -140 dBFS.
+pub fn rms_dbfs(samples: &[f32]) -> f32 {
+    20.0 * rms(samples).max(1e-7).log10()
+}
+
+/// Fixed meter scale: -60 dBFS => 0%, 0 dBFS => 100%.
+pub fn dbfs_level(dbfs: f32) -> f32 {
+    ((dbfs + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+/// Convenience for VU meters.
+pub fn level_from_rms(samples: &[f32]) -> f32 {
+    dbfs_level(rms_dbfs(samples))
 }
 
 pub fn frame_count(sample_count: usize) -> usize {
@@ -324,8 +344,9 @@ pub fn spectrum_bars(samples: &[f32], bars: usize) -> Vec<f32> {
     let f_lo = 40.0f32;
     let f_hi = nyquist.min(7800.0);
     let bin_hz = SAMPLE_RATE as f32 / N as f32;
+    // Hann coherent gain 0.5: a full-scale sine has magnitude N/4.
+    let full_scale_magnitude = N as f32 / 4.0;
     let mut out = Vec::with_capacity(bars);
-    let mut global_max = 1e-6f32;
     for b in 0..bars {
         let t0 = b as f32 / bars as f32;
         let t1 = (b + 1) as f32 / bars as f32;
@@ -337,12 +358,9 @@ pub fn spectrum_bars(samples: &[f32], bars: usize) -> Vec<f32> {
         for &m in &mag[b0..b1] {
             peak = peak.max(m);
         }
-        global_max = global_max.max(peak);
-        out.push(peak);
-    }
-    for v in out.iter_mut() {
-        let norm = (*v / global_max).clamp(0.0, 1.0);
-        *v = norm.sqrt();
+        let amplitude = (peak / full_scale_magnitude).max(1e-7);
+        let dbfs = 20.0 * amplitude.log10();
+        out.push(dbfs_level(dbfs));
     }
     out
 }
@@ -441,5 +459,16 @@ mod tests {
         assert_eq!(bars.len(), 64);
         assert!(bars.iter().all(|v| (0.0..=1.0).contains(v)));
         assert!(bars.iter().any(|v| *v > 0.1));
+    }
+
+    #[test]
+    fn dbfs_meter_uses_fixed_scale() {
+        assert_eq!(dbfs_level(-60.0), 0.0);
+        assert_eq!(dbfs_level(-120.0), 0.0);
+        assert_eq!(dbfs_level(0.0), 1.0);
+        assert!((dbfs_level(-30.0) - 0.5).abs() < 1e-6);
+        let silence = vec![0.0f32; 4096];
+        assert_eq!(level_from_rms(&silence), 0.0);
+        assert_eq!(spectrum_bars(&silence, 32), vec![0.0; 32]);
     }
 }

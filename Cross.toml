@@ -1,0 +1,6 @@
+[target.aarch64-unknown-linux-gnu]
+# cpal/alsa-sys needs ALSA development headers for the target architecture.
+pre-build = [
+    "dpkg --add-architecture $CROSS_DEB_ARCH",
+    "apt-get update && apt-get install -y libasound2-dev:$CROSS_DEB_ARCH",
+]

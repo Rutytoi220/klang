@@ -1,4 +1,4 @@
-//! shaztui — keyboard-first terminal audio recognition & music intelligence.
+//! klang — keyboard-first terminal audio recognition & music intelligence.
 
 mod app;
 mod audio;
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "shaztui",
+    name = "klang",
     version,
     about = "Keyboard-first terminal audio recognition & music intelligence"
 )]
@@ -41,6 +41,8 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = WarpArg::AllWarps)]
         warp: WarpArg,
     },
+    /// Record 3s from Desktop + Mic and diagnose capture and Shazam.
+    DebugAudio,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +71,7 @@ async fn main() -> Result<()> {
         None => run_tui().await,
         Some(Commands::Index { dir }) => run_index(dir),
         Some(Commands::Identify { file, warp }) => run_identify(file, warp.into()).await,
+        Some(Commands::DebugAudio) => run_debug_audio().await,
     }
 }
 
@@ -84,7 +87,7 @@ async fn run_tui() -> Result<()> {
 
     let mut terminal = ratatui::init();
     let result = tui_loop(&mut terminal, &mut app).await;
-    app.audio.stop();
+    app.audio.stop_all();
     ratatui::restore();
     result
 }
@@ -235,11 +238,97 @@ async fn run_identify(file: PathBuf, warp: dsp::WarpMode) -> Result<()> {
                 print_lyrics(&lyrics);
             }
         }
+        Err(cloud::ShazamError::NoMatch) => {
+            println!("No match found.");
+        }
         Err(err) => {
             println!("No match found: {err}");
         }
     }
     Ok(())
+}
+
+async fn run_debug_audio() -> Result<()> {
+    use audio::{AudioEngine, InputMode, Lane};
+
+    let mut engine = AudioEngine::new();
+    println!("Starting Desktop + Mic capture…");
+    let started = engine.start(InputMode::Both);
+    if let Err(err) = &started {
+        eprintln!("capture start error: {err}");
+    }
+    if let Some(err) = engine.take_error() {
+        eprintln!("capture warning: {err}");
+    }
+    if !engine.is_lane_running(Lane::Desktop) && !engine.is_lane_running(Lane::Mic) {
+        anyhow::bail!("no audio lanes could be opened");
+    }
+
+    println!("Recording 3 seconds…");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let desktop = engine.snapshot(Lane::Desktop, 3.0);
+    let mic = engine.snapshot(Lane::Mic, 3.0);
+    let desktop_db = dsp::rms_dbfs(&desktop).max(-120.0);
+    let mic_db = dsp::rms_dbfs(&mic).max(-120.0);
+
+    for (lane, samples, db) in [
+        (Lane::Desktop, &desktop, desktop_db),
+        (Lane::Mic, &mic, mic_db),
+    ] {
+        let device = engine.device_name(lane).unwrap_or("<unavailable>");
+        let running = engine.is_lane_running(lane);
+        let counts = cloud::debug_peak_counts(samples);
+        let level = dsp::dbfs_level(db);
+        println!("\n{}:", lane.label());
+        println!("  device:   {device}");
+        println!(
+            "  running:  {} · {} samples",
+            if running { "yes" } else { "no" },
+            samples.len()
+        );
+        println!(
+            "  RMS:      {db:.1} dBFS ({:.0}% meter)",
+            level * 100.0
+        );
+        println!(
+            "  peaks:    b0={} b1={} b2={} b3={} (total {})",
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3],
+            counts.iter().sum::<usize>()
+        );
+    }
+
+    let (probe_lane, probe) = if !desktop.is_empty() && desktop_db >= mic_db {
+        (Lane::Desktop, &desktop)
+    } else if !mic.is_empty() {
+        (Lane::Mic, &mic)
+    } else {
+        (Lane::Desktop, &desktop)
+    };
+
+    println!("\nShazam probe using {} ({} samples)…", probe_lane.label(), probe.len());
+    match cloud::debug_shazam_request(probe).await {
+        Ok((status, body)) => {
+            println!("HTTP status: {status}");
+            println!("Response snippet: {}", snippet(&body, 600));
+        }
+        Err(err) => println!("Request error: {err}"),
+    }
+
+    engine.stop_all();
+    Ok(())
+}
+
+fn snippet(value: &str, max: usize) -> String {
+    let text = value.replace('\n', " ").replace('\r', "");
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
 }
 
 fn print_lyrics(lyrics: &cloud::LyricsDoc) {

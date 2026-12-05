@@ -1,5 +1,5 @@
 [package]
-name = "shaztui"
+name = "klang"
 version = "0.1.0"
 edition = "2021"
 description = "Keyboard-first terminal audio recognition & music intelligence TUI"

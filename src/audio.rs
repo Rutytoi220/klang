@@ -1,11 +1,12 @@
 //! Audio capture and decoding.
 //!
-//! A thread-safe 15 second ring buffer receives 16 kHz mono f32 samples from
-//! one of three sources:
-//!   * `DesktopMonitor` – PipeWire `pw-record --target=@DEFAULT_MONITOR@`
-//!     (falls back to CPAL when PipeWire is unavailable).
-//!   * `Microphone` – `pw-record` on the default source (CPAL fallback).
-//!   * `FileInput` – decoded by Symphonia and resampled to 16 kHz.
+//! Two independent 15 second ring buffers are fed by parallel capture threads:
+//!   * `Desktop` – PipeWire default sink monitor (`pw-record`), with `parec`
+//!     and CPAL monitor fallbacks.
+//!   * `Mic` – default source (`pw-record`), with `parec` and CPAL fallbacks.
+//!
+//! Both lanes run simultaneously by default. Local file decoding (Symphonia)
+//! is retained for indexing and one-shot CLI identification.
 
 use crate::dsp;
 use anyhow::{anyhow, bail, Context, Result};
@@ -30,38 +31,73 @@ use symphonia::core::probe::Hint;
 
 pub const RING_SECONDS: usize = 15;
 pub const RING_CAPACITY: usize = dsp::SAMPLE_RATE as usize * RING_SECONDS;
+/// Buffers quieter than this are treated as silence for identification.
+pub const SILENCE_RMS: f32 = 0.002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    DesktopMonitor,
-    Microphone,
-    FileInput,
+pub enum InputMode {
+    Both,
+    DesktopOnly,
+    MicOnly,
 }
 
-impl Source {
+impl Default for InputMode {
+    fn default() -> Self {
+        Self::Both
+    }
+}
+
+impl InputMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Both => Self::DesktopOnly,
+            Self::DesktopOnly => Self::MicOnly,
+            Self::MicOnly => Self::Both,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::DesktopMonitor => "Desktop monitor",
-            Self::Microphone => "Microphone",
-            Self::FileInput => "File input",
+            Self::Both => "Desktop + Mic",
+            Self::DesktopOnly => "Desktop Only",
+            Self::MicOnly => "Mic Only",
         }
     }
 
-    pub fn badge(self) -> &'static str {
+    pub fn desktop_enabled(self) -> bool {
+        matches!(self, Self::Both | Self::DesktopOnly)
+    }
+
+    pub fn mic_enabled(self) -> bool {
+        matches!(self, Self::Both | Self::MicOnly)
+    }
+
+    pub fn lanes(self) -> Vec<Lane> {
+        let mut lanes = Vec::with_capacity(2);
+        if self.desktop_enabled() {
+            lanes.push(Lane::Desktop);
+        }
+        if self.mic_enabled() {
+            lanes.push(Lane::Mic);
+        }
+        lanes
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Desktop,
+    Mic,
+}
+
+impl Lane {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::DesktopMonitor => "MONITOR",
-            Self::Microphone => "MIC",
-            Self::FileInput => "FILE",
+            Self::Desktop => "Desktop",
+            Self::Mic => "Mic",
         }
     }
 
-    /// Toggle between the two live input sources (file input is not toggled).
-    pub fn toggled_input(self) -> Self {
-        match self {
-            Self::Microphone | Self::FileInput => Self::DesktopMonitor,
-            Self::DesktopMonitor => Self::Microphone,
-        }
-    }
 }
 
 /// Thread-safe rolling buffer of 16 kHz mono samples.
@@ -208,82 +244,14 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio> {
     })
 }
 
-/// Live capture engine. Owns exactly one capture thread at a time.
-pub struct AudioEngine {
-    ring: AudioRing,
-    source: Option<Source>,
+struct CaptureHandle {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     child: Arc<Mutex<Option<Child>>>,
-    error: Arc<Mutex<Option<String>>>,
 }
 
-impl AudioEngine {
-    pub fn new() -> Self {
-        Self {
-            ring: AudioRing::new(RING_CAPACITY),
-            source: None,
-            stop: Arc::new(AtomicBool::new(false)),
-            thread: None,
-            child: Arc::new(Mutex::new(None)),
-            error: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    pub fn ring(&self) -> &AudioRing {
-        &self.ring
-    }
-
-    pub fn take_error(&self) -> Option<String> {
-        self.error.lock().ok().and_then(|mut e| e.take())
-    }
-
-    pub fn snapshot_secs(&self, secs: f64) -> Vec<f32> {
-        let n = (secs.max(0.0) * dsp::SAMPLE_RATE as f64) as usize;
-        self.ring.snapshot(n)
-    }
-
-    /// Start (or seamlessly switch to) a live source.
-    pub fn start(&mut self, source: Source) -> Result<()> {
-        if source == Source::FileInput {
-            bail!("file input must be loaded with load_file()");
-        }
-        self.stop_capture();
-        self.ring.clear();
-        *self.error.lock().unwrap() = None;
-
-        let started = match source {
-            Source::DesktopMonitor => self.start_pw_record(Some("@DEFAULT_MONITOR@"))?,
-            Source::Microphone => self.start_pw_record(None)?,
-            Source::FileInput => false,
-        };
-
-        if !started {
-            self.start_cpal(source)?;
-        }
-        self.source = Some(source);
-        Ok(())
-    }
-
-    /// Decode a local file, fill the ring, and switch to file mode.
-    /// This is the `FileInput` live-source path (also useful for tests/tools).
-    #[allow(dead_code)]
-    pub fn load_file(&mut self, path: &Path) -> Result<f64> {
-        self.stop_capture();
-        let decoded = decode_audio_file(path)?;
-        let samples = decoded.resampled_16k();
-        self.ring.clear();
-        self.ring.push(&samples);
-        self.source = Some(Source::FileInput);
-        Ok(decoded.duration_secs)
-    }
-
-    pub fn stop(&mut self) {
-        self.stop_capture();
-        self.source = None;
-    }
-
-    fn stop_capture(&mut self) {
+impl CaptureHandle {
+    fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
@@ -294,125 +262,238 @@ impl AudioEngine {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        self.stop = Arc::new(AtomicBool::new(false));
+    }
+}
+
+/// Simultaneous desktop + microphone capture engine.
+pub struct AudioEngine {
+    desktop_ring: AudioRing,
+    mic_ring: AudioRing,
+    desktop_capture: Option<CaptureHandle>,
+    mic_capture: Option<CaptureHandle>,
+    desktop_device: Option<String>,
+    mic_device: Option<String>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl AudioEngine {
+    pub fn new() -> Self {
+        Self {
+            desktop_ring: AudioRing::new(RING_CAPACITY),
+            mic_ring: AudioRing::new(RING_CAPACITY),
+            desktop_capture: None,
+            mic_capture: None,
+            desktop_device: None,
+            mic_device: None,
+            error: Arc::new(Mutex::new(None)),
+        }
     }
 
-    fn start_pw_record(&mut self, target: Option<&str>) -> Result<bool> {
-        let mut cmd = Command::new("pw-record");
-        if let Some(target) = target {
-            cmd.arg(format!("--target={target}"));
+    pub fn snapshot(&self, lane: Lane, secs: f64) -> Vec<f32> {
+        let n = (secs.max(0.0) * dsp::SAMPLE_RATE as f64) as usize;
+        self.ring(lane).snapshot(n)
+    }
+
+    pub fn snapshot_samples(&self, lane: Lane, samples: usize) -> Vec<f32> {
+        self.ring(lane).snapshot(samples)
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut e| e.take())
+    }
+
+    /// Resolved PipeWire/PulseAudio node name currently used by a lane.
+    pub fn device_name(&self, lane: Lane) -> Option<&str> {
+        match lane {
+            Lane::Desktop => self.desktop_device.as_deref(),
+            Lane::Mic => self.mic_device.as_deref(),
         }
-        cmd.args([
-            "--format=s16",
-            "--rate=16000",
-            "--channels=1",
-            "-",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    }
 
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(_) => return Ok(false),
-        };
-
-        // Give pw-record a moment to fail on a bad target before committing.
-        thread::sleep(Duration::from_millis(120));
-        if let Ok(Some(_status)) = child.try_wait() {
-            return Ok(false);
+    pub fn is_lane_running(&self, lane: Lane) -> bool {
+        match lane {
+            Lane::Desktop => self.desktop_capture.is_some(),
+            Lane::Mic => self.mic_capture.is_some(),
         }
+    }
 
-        let stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => {
-                let _ = child.kill();
-                return Ok(false);
+    /// Begin capturing the lanes requested by `mode`, stopping the others.
+    pub fn start(&mut self, mode: InputMode) -> Result<()> {
+        self.stop_all();
+        self.set_mode(mode)
+    }
+
+    /// Apply an input mode without disturbing lanes that should keep running.
+    pub fn set_mode(&mut self, mode: InputMode) -> Result<()> {
+        let want_desktop = mode.desktop_enabled();
+        let want_mic = mode.mic_enabled();
+        let mut failures = Vec::new();
+
+        let mut desktop_ok = self.desktop_capture.is_some();
+        if want_desktop && !desktop_ok {
+            match self.start_lane(Lane::Desktop) {
+                Ok(()) => desktop_ok = true,
+                Err(err) => failures.push(err.to_string()),
             }
-        };
-        *self.child.lock().unwrap() = Some(child);
+        }
+        let mut mic_ok = self.mic_capture.is_some();
+        if want_mic && !mic_ok {
+            match self.start_lane(Lane::Mic) {
+                Ok(()) => mic_ok = true,
+                Err(err) => failures.push(err.to_string()),
+            }
+        }
 
-        let ring = self.ring.clone();
-        let stop = self.stop.clone();
+        let any_enabled = (want_desktop && desktop_ok) || (want_mic && mic_ok);
+        if !any_enabled {
+            bail!(
+                "no audio source available{}",
+                if failures.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", failures.join("; "))
+                }
+            );
+        }
+
+        if !want_desktop {
+            self.stop_lane(Lane::Desktop);
+        }
+        if !want_mic {
+            self.stop_lane(Lane::Mic);
+        }
+        if !failures.is_empty() {
+            set_error(
+                &self.error,
+                format!("{} (using available inputs)", failures.join("; ")),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn stop_all(&mut self) {
+        self.stop_lane(Lane::Desktop);
+        self.stop_lane(Lane::Mic);
+    }
+
+    fn ring(&self, lane: Lane) -> &AudioRing {
+        match lane {
+            Lane::Desktop => &self.desktop_ring,
+            Lane::Mic => &self.mic_ring,
+        }
+    }
+
+    fn stop_lane(&mut self, lane: Lane) {
+        let capture = match lane {
+            Lane::Desktop => self.desktop_capture.take(),
+            Lane::Mic => self.mic_capture.take(),
+        };
+        if let Some(capture) = capture {
+            capture.stop();
+        }
+        match lane {
+            Lane::Desktop => self.desktop_device = None,
+            Lane::Mic => self.mic_device = None,
+        }
+        self.ring(lane).clear();
+    }
+
+    fn start_lane(&mut self, lane: Lane) -> Result<()> {
+        let ring = self.ring(lane).clone();
         let error = self.error.clone();
-        let child_slot = self.child.clone();
-        self.thread = Some(thread::spawn(move || {
-            let mut reader = stdout;
-            let mut buf = [0u8; 8192];
-            let mut carry: Option<u8> = None;
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let mut bytes: Vec<u8> = Vec::with_capacity(n + 1);
-                        if let Some(b) = carry.take() {
-                            bytes.push(b);
-                        }
-                        bytes.extend_from_slice(&buf[..n]);
-                        let usable = bytes.len() & !1;
-                        if usable < bytes.len() {
-                            carry = Some(bytes[usable]);
-                        }
-                        let mut samples = Vec::with_capacity(usable / 2);
-                        for pair in bytes[..usable].chunks_exact(2) {
-                            let v = i16::from_le_bytes([pair[0], pair[1]]);
-                            samples.push(v as f32 / 32768.0);
-                        }
-                        ring.push(&samples);
+        self.ring(lane).clear();
+
+        match lane {
+            Lane::Desktop => {
+                // 1) Resolve the default sink and record its monitor source.
+                if let Some(monitor) = default_sink_monitor() {
+                    if let Some(capture) =
+                        spawn_parec_device(&monitor, lane, ring.clone(), error.clone())
+                    {
+                        self.store_capture(lane, capture, monitor);
+                        return Ok(());
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    if let Some(capture) = spawn_pw_cat(
+                        Some(&monitor),
+                        lane,
+                        ring.clone(),
+                        error.clone(),
+                    ) {
+                        self.store_capture(lane, capture, monitor);
+                        return Ok(());
+                    }
+                }
+
+                // 2) Ask pw-record to capture from the sink side. A WAV header is
+                // stripped by the reader when pw-record chooses to emit one.
+                if let Some(capture) = spawn_pw_record_sink(lane, ring.clone(), error.clone()) {
+                    self.store_capture(
+                        lane,
+                        capture,
+                        "default sink monitor (pw-record)".to_string(),
+                    );
+                    return Ok(());
+                }
+
+                match start_cpal_capture(lane, ring, error.clone()) {
+                    Ok((capture, name)) => {
+                        self.store_capture(lane, capture, name);
+                        Ok(())
+                    }
+                    Err(err) => Err(anyhow!(
+                        "desktop monitor unavailable (no PipeWire sink monitor): {err}"
+                    )),
                 }
             }
-            if !stop.load(Ordering::Relaxed) {
-                if let Ok(mut slot) = error.lock() {
-                    *slot = Some("PipeWire capture stopped unexpectedly".to_string());
+            Lane::Mic => {
+                // A monitor source as the default source would duplicate Desktop.
+                let source = default_microphone_source().ok_or_else(|| {
+                    anyhow!(
+                        "microphone unavailable: default source is a monitor or pactl is missing"
+                    )
+                })?;
+
+                if let Some(capture) = spawn_parec_device(
+                    "@DEFAULT_SOURCE@",
+                    lane,
+                    ring.clone(),
+                    error.clone(),
+                ) {
+                    self.store_capture(lane, capture, source);
+                    return Ok(());
+                }
+                if let Some(capture) =
+                    spawn_pw_cat(None, lane, ring.clone(), error.clone())
+                {
+                    self.store_capture(lane, capture, source);
+                    return Ok(());
+                }
+                if let Some(capture) = spawn_pw_record_default(lane, ring.clone(), error.clone())
+                {
+                    self.store_capture(lane, capture, source);
+                    return Ok(());
+                }
+
+                match start_cpal_capture(lane, ring, error.clone()) {
+                    Ok((capture, name)) => {
+                        self.store_capture(lane, capture, name);
+                        Ok(())
+                    }
+                    Err(err) => Err(anyhow!("microphone unavailable: {err}")),
                 }
             }
-            if let Ok(mut slot) = child_slot.lock() {
-                if let Some(mut child) = slot.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }));
-        Ok(true)
+        }
     }
 
-    fn start_cpal(&mut self, source: Source) -> Result<()> {
-        let stop = self.stop.clone();
-        let ring = self.ring.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
-        let handle = thread::spawn(move || {
-            match build_cpal_stream(source, ring) {
-                Ok(stream) => {
-                    let _ = tx.send(Ok(()));
-                    while !stop.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                    drop(stream);
-                }
-                Err(err) => {
-                    let _ = tx.send(Err(err));
-                }
+    fn store_capture(&mut self, lane: Lane, capture: CaptureHandle, device: String) {
+        match lane {
+            Lane::Desktop => {
+                self.desktop_capture = Some(capture);
+                self.desktop_device = Some(device);
             }
-        });
-        match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(())) => {
-                self.thread = Some(handle);
-                Ok(())
-            }
-            Ok(Err(err)) => {
-                let _ = handle.join();
-                Err(err)
-            }
-            Err(_) => {
-                // Slow device initialization; keep the thread and assume success.
-                self.thread = Some(handle);
-                Ok(())
+            Lane::Mic => {
+                self.mic_capture = Some(capture);
+                self.mic_device = Some(device);
             }
         }
     }
@@ -426,34 +507,344 @@ impl Default for AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
-        self.stop_capture();
+        self.stop_all();
     }
 }
 
-fn pick_device(source: Source, host: &cpal::Host) -> Option<Device> {
-    if source == Source::DesktopMonitor {
-        if let Ok(devices) = host.input_devices() {
-            for device in devices {
-                if let Ok(name) = device.name() {
-                    let lower = name.to_lowercase();
-                    if lower.contains("monitor") || lower.contains("stereo mix") {
-                        return Some(device);
+fn set_error(slot: &Arc<Mutex<Option<String>>>, message: String) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(message);
+    }
+}
+
+fn pactl_output(args: &[&str]) -> Option<String> {
+    let output = Command::new("pactl").args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn pulse_source_exists(name: &str) -> bool {
+    match pactl_output(&["list", "short", "sources"]) {
+        Some(list) => list.lines().any(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .map(|candidate| candidate == name)
+                .unwrap_or(false)
+        }),
+        // If the lookup itself is unavailable we still try the monitor node.
+        None => true,
+    }
+}
+
+/// Resolve the active default sink monitor, e.g. `alsa_output....monitor`.
+fn default_sink_monitor() -> Option<String> {
+    let sink = pactl_output(&["get-default-sink"])?;
+    let monitor = if sink.ends_with(".monitor") {
+        sink
+    } else {
+        format!("{sink}.monitor")
+    };
+    if pulse_source_exists(&monitor) {
+        Some(monitor)
+    } else {
+        None
+    }
+}
+
+/// Resolve a real microphone source. A monitor source is rejected so Desktop
+/// and Mic can never open the same PipeWire node.
+fn default_microphone_source() -> Option<String> {
+    let source = pactl_output(&["get-default-source"])?;
+    if source.ends_with(".monitor") {
+        return None;
+    }
+    Some(source)
+}
+
+fn spawn_parec_device(
+    device: &str,
+    lane: Lane,
+    ring: AudioRing,
+    error: Arc<Mutex<Option<String>>>,
+) -> Option<CaptureHandle> {
+    let args = vec![
+        "--raw".to_string(),
+        "--format=s16le".to_string(),
+        "--rate=16000".to_string(),
+        "--channels=1".to_string(),
+        format!("--device={device}"),
+    ];
+    spawn_external("parec", &args, lane, ring, error)
+}
+
+fn spawn_pw_cat(
+    target: Option<&str>,
+    lane: Lane,
+    ring: AudioRing,
+    error: Arc<Mutex<Option<String>>>,
+) -> Option<CaptureHandle> {
+    let mut args = vec![
+        "--record".to_string(),
+        "--raw".to_string(),
+        "--format=s16".to_string(),
+        "--rate=16000".to_string(),
+        "--channels=1".to_string(),
+    ];
+    if let Some(target) = target {
+        args.push(format!("--target={target}"));
+    }
+    args.push("-".to_string());
+    spawn_external("pw-cat", &args, lane, ring, error)
+}
+
+fn spawn_pw_record_sink(
+    lane: Lane,
+    ring: AudioRing,
+    error: Arc<Mutex<Option<String>>>,
+) -> Option<CaptureHandle> {
+    let args = vec![
+        "-P".to_string(),
+        "{ stream.capture.sink=true }".to_string(),
+        "--format=s16".to_string(),
+        "--rate=16000".to_string(),
+        "--channels=1".to_string(),
+        "-".to_string(),
+    ];
+    spawn_external("pw-record", &args, lane, ring, error)
+}
+
+fn spawn_pw_record_default(
+    lane: Lane,
+    ring: AudioRing,
+    error: Arc<Mutex<Option<String>>>,
+) -> Option<CaptureHandle> {
+    let args = vec![
+        "--format=s16".to_string(),
+        "--rate=16000".to_string(),
+        "--channels=1".to_string(),
+        "-".to_string(),
+    ];
+    spawn_external("pw-record", &args, lane, ring, error)
+}
+
+fn spawn_external(
+    program: &str,
+    args: &[String],
+    lane: Lane,
+    ring: AudioRing,
+    error: Arc<Mutex<Option<String>>>,
+) -> Option<CaptureHandle> {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return None,
+    };
+
+    // Give the recorder a moment to reject an unsupported target/device.
+    thread::sleep(Duration::from_millis(120));
+    if let Ok(Some(_status)) = child.try_wait() {
+        return None;
+    }
+
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill();
+            return None;
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let reader_stop = stop.clone();
+    let reader_child = child_slot.clone();
+    let reader_error = error.clone();
+    let label = lane.label();
+    let handle = thread::spawn(move || {
+        let mut reader = stdout;
+        let mut buf = [0u8; 8192];
+        let mut carry: Option<u8> = None;
+        let mut header_checked = false;
+        let mut sniff = Vec::new();
+        loop {
+            if reader_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut chunk = buf[..n].to_vec();
+                    if !header_checked {
+                        sniff.extend_from_slice(&chunk);
+                        chunk.clear();
+                        if sniff.len() < 4 {
+                            continue;
+                        }
+                        if sniff.starts_with(b"RIFF") {
+                            // pw-record may emit a WAV header even on stdout.
+                            if sniff.len() < 44 {
+                                continue;
+                            }
+                            chunk.extend_from_slice(&sniff[44..]);
+                            sniff.clear();
+                        } else {
+                            chunk.extend_from_slice(&sniff);
+                            sniff.clear();
+                        }
+                        header_checked = true;
+                    }
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let mut bytes: Vec<u8> = Vec::with_capacity(chunk.len() + 1);
+                    if let Some(b) = carry.take() {
+                        bytes.push(b);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                    let usable = bytes.len() & !1;
+                    if usable < bytes.len() {
+                        carry = Some(bytes[usable]);
+                    }
+                    let mut samples = Vec::with_capacity(usable / 2);
+                    for pair in bytes[..usable].chunks_exact(2) {
+                        let value = i16::from_le_bytes([pair[0], pair[1]]);
+                        samples.push(value as f32 / 32768.0);
+                    }
+                    ring.push(&samples);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if !reader_stop.load(Ordering::Relaxed) {
+            set_error(
+                &reader_error,
+                format!("{label} capture stopped unexpectedly"),
+            );
+        }
+        if let Ok(mut slot) = reader_child.lock() {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    });
+
+    Some(CaptureHandle {
+        stop,
+        thread: Some(handle),
+        child: child_slot,
+    })
+}
+
+fn start_cpal_capture(
+    lane: Lane,
+    ring: AudioRing,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<(CaptureHandle, String)> {
+    let device_name = {
+        let host = cpal::default_host();
+        let device = pick_device(lane, &host)
+            .ok_or_else(|| anyhow!("no suitable {} device", lane.label()))?;
+        device
+            .name()
+            .unwrap_or_else(|_| lane.label().to_string())
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
+    let thread_stop = stop.clone();
+    let handle = thread::spawn(move || {
+        match build_cpal_stream(lane, ring, error) {
+            Ok(stream) => {
+                let _ = tx.send(Ok(()));
+                while !thread_stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                drop(stream);
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err));
+            }
+        }
+    });
+
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(())) => Ok((
+            CaptureHandle {
+                stop,
+                thread: Some(handle),
+                child: Arc::new(Mutex::new(None)),
+            },
+            device_name,
+        )),
+        Ok(Err(err)) => {
+            let _ = handle.join();
+            Err(err)
+        }
+        Err(_) => Ok((
+            CaptureHandle {
+                stop,
+                thread: Some(handle),
+                child: Arc::new(Mutex::new(None)),
+            },
+            device_name,
+        )),
+    }
+}
+
+fn pick_device(lane: Lane, host: &cpal::Host) -> Option<Device> {
+    match lane {
+        Lane::Desktop => {
+            // Only a monitor/stereo-mix input is valid for desktop capture.
+            if let Ok(devices) = host.input_devices() {
+                for device in devices {
+                    if let Ok(name) = device.name() {
+                        let lower = name.to_lowercase();
+                        if lower.contains("monitor") || lower.contains("stereo mix") {
+                            return Some(device);
+                        }
                     }
                 }
             }
+            None
+        }
+        Lane::Mic => {
+            let device = host.default_input_device()?;
+            if let Ok(name) = device.name() {
+                if name.to_lowercase().contains("monitor") {
+                    return None;
+                }
+            }
+            Some(device)
         }
     }
-    host.default_input_device()
 }
 
-fn build_cpal_stream(source: Source, ring: AudioRing) -> Result<Stream> {
+fn build_cpal_stream(
+    lane: Lane,
+    ring: AudioRing,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<Stream> {
     let host = cpal::default_host();
-    let device = pick_device(source, &host).ok_or_else(|| anyhow!("no input audio device"))?;
+    let device = pick_device(lane, &host).ok_or_else(|| anyhow!("no input audio device"))?;
     let supported = device.default_input_config().context("input config")?;
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let channels = config.channels as usize;
     let sample_rate = config.sample_rate.0;
+    let label = lane.label();
 
     let stream = match sample_format {
         SampleFormat::F32 => make_stream::<f32, _>(
@@ -462,6 +853,8 @@ fn build_cpal_stream(source: Source, ring: AudioRing) -> Result<Stream> {
             channels,
             sample_rate,
             ring,
+            error.clone(),
+            label,
             |v| v,
         )?,
         SampleFormat::I16 => make_stream::<i16, _>(
@@ -470,6 +863,8 @@ fn build_cpal_stream(source: Source, ring: AudioRing) -> Result<Stream> {
             channels,
             sample_rate,
             ring,
+            error.clone(),
+            label,
             |v| v as f32 / 32768.0,
         )?,
         SampleFormat::U16 => make_stream::<u16, _>(
@@ -478,6 +873,8 @@ fn build_cpal_stream(source: Source, ring: AudioRing) -> Result<Stream> {
             channels,
             sample_rate,
             ring,
+            error.clone(),
+            label,
             |v| (v as f32 - 32768.0) / 32768.0,
         )?,
         SampleFormat::I32 => make_stream::<i32, _>(
@@ -486,6 +883,8 @@ fn build_cpal_stream(source: Source, ring: AudioRing) -> Result<Stream> {
             channels,
             sample_rate,
             ring,
+            error.clone(),
+            label,
             |v| v as f32 / 2_147_483_648.0,
         )?,
         SampleFormat::U32 => make_stream::<u32, _>(
@@ -494,6 +893,8 @@ fn build_cpal_stream(source: Source, ring: AudioRing) -> Result<Stream> {
             channels,
             sample_rate,
             ring,
+            error.clone(),
+            label,
             |v| (v as f32 - 2_147_483_648.0) / 2_147_483_648.0,
         )?,
         other => bail!("unsupported sample format: {other:?}"),
@@ -508,6 +909,8 @@ fn make_stream<T, F>(
     channels: usize,
     sample_rate: u32,
     ring: AudioRing,
+    error: Arc<Mutex<Option<String>>>,
+    label: &'static str,
     mut convert: F,
 ) -> Result<Stream>
 where
@@ -533,7 +936,9 @@ where
             callback_ring.push(&mono);
         }
     };
-    let error_callback = |_err: cpal::StreamError| {};
+    let error_callback = move |err: cpal::StreamError| {
+        set_error(&error, format!("{label} stream error: {err}"));
+    };
     device
         .build_input_stream(config, data_callback, error_callback, None)
         .map_err(|err| anyhow!("building input stream: {err}"))

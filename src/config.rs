@@ -1,6 +1,6 @@
-//! Configuration handling for shaztui.
+//! Configuration handling for klang.
 //!
-//! The config lives at `~/.config/shaztui/config.toml` and is created with
+//! The config lives at `~/.config/klang/config.toml` and is created with
 //! sensible defaults on first run. Parsing is intentionally forgiving: a broken
 //! config falls back to defaults rather than preventing the TUI from starting.
 
@@ -18,8 +18,8 @@ pub struct Config {
     pub sample_window_secs: u64,
     /// Optional AcoustID key, reserved for future enrichment providers.
     pub acoustid_api_key: Option<String>,
-    /// Optional shell hook executed with `x`. Receives SHAZTUI_TITLE,
-    /// SHAZTUI_ARTIST, SHAZTUI_ALBUM environment variables.
+    /// Optional shell hook executed with `x`. Receives KLANG_TITLE,
+    /// KLANG_ARTIST, KLANG_ALBUM environment variables.
     pub on_match_cmd: Option<String>,
 }
 
@@ -37,7 +37,7 @@ impl Default for Config {
 pub fn config_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("shaztui")
+        .join("klang")
 }
 
 pub fn config_path() -> PathBuf {
@@ -47,11 +47,11 @@ pub fn config_path() -> PathBuf {
 pub fn data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("shaztui")
+        .join("klang")
 }
 
 pub fn db_path() -> PathBuf {
-    data_dir().join("shaztui.db")
+    data_dir().join("klang.db")
 }
 
 impl Config {
@@ -61,7 +61,7 @@ impl Config {
         match Self::load_or_create() {
             Ok(cfg) => cfg,
             Err(err) => {
-                eprintln!("shaztui: could not load config ({err}), using defaults");
+                eprintln!("klang: could not load config ({err}), using defaults");
                 Self::default()
             }
         }
@@ -83,7 +83,7 @@ impl Config {
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
         let mut text = String::from(
-            "# shaztui configuration\n# auto_listen: begin capturing desktop audio on startup\n# sample_window_secs: rolling window used for automatic identification\n",
+            "# klang configuration\n# auto_listen: begin capturing desktop audio on startup\n# sample_window_secs: rolling window used for automatic identification\n",
         );
         text.push_str(&toml::to_string_pretty(&cfg)?);
         fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
