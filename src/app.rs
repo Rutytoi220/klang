@@ -184,6 +184,7 @@ pub struct App {
     pub prompt: Option<PromptState>,
     pub indexing: Option<IndexState>,
     pub quit: bool,
+    pub vim_cmd: Option<String>,
     tx: UnboundedSender<BgEvent>,
     rx: UnboundedReceiver<BgEvent>,
     last_auto: Instant,
@@ -220,6 +221,7 @@ impl App {
             prompt: None,
             indexing: None,
             quit: false,
+            vim_cmd: None,
             tx,
             rx,
             last_auto: Instant::now(),
@@ -584,6 +586,33 @@ impl App {
             return true;
         }
 
+        if let Some(mut cmd) = self.vim_cmd.take() {
+            match code {
+                KeyCode::Enter => {
+                    if matches!(cmd.as_str(), "q" | "q!" | "wq" | "wq!" | "x" | "quit" | "exit") {
+                        self.quit = true;
+                    }
+                }
+                KeyCode::Esc => {}
+                KeyCode::Backspace => {
+                    if cmd.pop().is_some() {
+                        self.vim_cmd = Some(cmd);
+                    }
+                }
+                KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                    cmd.push(c);
+                    self.vim_cmd = Some(cmd);
+                }
+                _ => {}
+            }
+            return self.quit;
+        }
+
+        if code == KeyCode::Char(':') && !modifiers.contains(KeyModifiers::CONTROL) {
+            self.vim_cmd = Some(String::new());
+            return self.quit;
+        }
+
         match code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char(' ') => self.toggle_listening(),
@@ -725,9 +754,12 @@ async fn identify_worker(
         }
     }
 
+    // Shazam is authoritative when it returns a match: local fingerprint
+    // false-positives against a large library must never override a real
+    // catalog hit. Local matching is the fallback for when Shazam has nothing
+    // (offline releases, unique edits), and then only at solid confidence.
     let prefer_local = match (&local_best, &cloud_best) {
-        (Some((found, _, _)), Some(_)) => found.confidence >= CLOUD_CONFIDENCE,
-        (Some(_), None) => true,
+        (Some((found, _, _)), None) => found.confidence >= 0.30 && found.matched_hashes >= 20,
         _ => false,
     };
 
